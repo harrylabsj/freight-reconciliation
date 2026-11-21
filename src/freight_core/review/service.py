@@ -97,22 +97,12 @@ class ReviewService:
 
     def mark_stale_for_run(self, case_id: str, new_run_id: str) -> int:
         """新 run 后：旧决定所绑 result_digest 与新结果不一致 → STALE（§12.1 G）。"""
-        stale = 0
-        for d in self.db.conn.execute(
-                "SELECT * FROM review_decisions WHERE case_id=? AND status='ACTIVE'",
-                (case_id,)).fetchall():
-            new_result = self.db.conn.execute(
-                "SELECT result_digest FROM results WHERE run_id=? AND group_id=?",
-                (new_run_id, d["group_id"])).fetchone()
-            still_valid = new_result is not None \
-                and new_result["result_digest"] == d["result_digest"]
-            if not still_valid:
-                with self.db.conn:
-                    self.db.conn.execute(
-                        "UPDATE review_decisions SET status=? WHERE decision_id=?",
-                        (REVIEW_STALE, d["decision_id"]))
-                stale += 1
-        return stale
+        return self.db.conn.execute(
+            "UPDATE review_decisions AS d SET status=? WHERE case_id=? AND status='ACTIVE'"
+            " AND NOT EXISTS (SELECT 1 FROM results r WHERE r.run_id=?"
+            " AND r.group_id=d.group_id AND r.result_digest=d.result_digest)",
+            (REVIEW_STALE, case_id, new_run_id),
+        ).rowcount
 
     def list_decisions(self, case_id: str, run_id: str | None = None) -> list[dict]:
         sql = "SELECT * FROM review_decisions WHERE case_id=?"

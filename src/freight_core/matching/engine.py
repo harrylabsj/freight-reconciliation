@@ -21,7 +21,7 @@ class MatchEngine:
         self.date_window_days = date_window_days
 
     def run(self, case_id: str, case: dict, aliases: dict[str, str] | None = None) -> dict:
-        """对案件全部未消费 bill_lines 做匹配，写 match_assignments。
+        """在调用方的核算事务内为未消费账单行写入 match_assignments。
 
         aliases: 已确认的编号映射 {bill_trip_ref: trip_id}（P2，需有确认记录才传入）。
         返回 {assigned, unmatched, ambiguous, conflict, out_of_scope, candidates}。
@@ -37,56 +37,55 @@ class MatchEngine:
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         period_from = instant(case["period_from"])
         period_to = instant(case["period_to"])
-        with self.db.conn:
-            for line in lines:
-                if line["consumption_run"] is not None:
-                    continue  # 已被历史 run 消费的行不再改写
-                carrier = line["carrier_id"]
-                state, trip_id, method = MATCH_UNMATCHED, None, "NONE"
-                candidates: list[str] = []
-                if carrier != case["carrier_id"]:
-                    state = MATCH_OUT_OF_SCOPE  # 明确不属本案件（跨承运商隔离）
-                elif line["trip_ref"]:
-                    trip = trips.get(line["trip_ref"])
-                    alias_hit = aliases.get(line["trip_ref"])
-                    if trip is not None and trip["carrier_id"] == carrier:
-                        state, trip_id, method = MATCH_EXACT, trip["trip_id"], "P1"
-                    elif alias_hit and alias_hit in trips \
-                            and trips[alias_hit]["carrier_id"] == carrier:
-                        state, trip_id, method = MATCH_EXACT, alias_hit, "P2"
-                    elif trip is not None and trip["carrier_id"] != carrier:
-                        state = MATCH_CONFLICT  # CARRIER_CONFLICT：编号存在但主体不符
-                    elif alias_hit is not None:
-                        state = MATCH_CONFLICT
-                    else:
-                        # P3 候选：同承运商 + 账期内（仅建议，不自动绑定）
-                        for tid, trip in sorted(trips.items()):
-                            if trip["carrier_id"] != carrier:
-                                continue
-                            dep = instant(trip["departed_at"])
-                            if period_from <= dep < period_to:
-                                candidates.append(tid)
-                        if candidates:
-                            state = MATCH_AMBIGUOUS
-                if line["charge_code"] not in ("BASE", "WAIT", "TOLL"):
-                    state = MATCH_OUT_OF_SCOPE
-                self.db.conn.execute(
-                    "INSERT OR REPLACE INTO match_assignments (case_id, bill_line_id,"
-                    " trip_id, occurrence_id, method, state, decided_by, decided_at,"
-                    " candidates, version) VALUES (?,?,?,?,?,?,?,?,?,1)",
-                    (case_id, line["line_id"], trip_id, line["occurrence_id"], method,
-                     state, "system", now, json.dumps(candidates)))
-                if state == MATCH_EXACT:
-                    stats["assigned"] += 1
-                elif state == MATCH_AMBIGUOUS:
-                    stats["ambiguous"] += 1
-                    stats["candidates"][line["line_id"]] = candidates
-                elif state == MATCH_CONFLICT:
-                    stats["conflict"] += 1
-                elif state == MATCH_OUT_OF_SCOPE:
-                    stats["out_of_scope"] += 1
+        for line in lines:
+            if line["consumption_run"] is not None:
+                continue  # 已被历史 run 消费的行不再改写
+            carrier = line["carrier_id"]
+            state, trip_id, method = MATCH_UNMATCHED, None, "NONE"
+            candidates: list[str] = []
+            if carrier != case["carrier_id"]:
+                state = MATCH_OUT_OF_SCOPE  # 明确不属本案件（跨承运商隔离）
+            elif line["trip_ref"]:
+                trip = trips.get(line["trip_ref"])
+                alias_hit = aliases.get(line["trip_ref"])
+                if trip is not None and trip["carrier_id"] == carrier:
+                    state, trip_id, method = MATCH_EXACT, trip["trip_id"], "P1"
+                elif alias_hit and alias_hit in trips \
+                        and trips[alias_hit]["carrier_id"] == carrier:
+                    state, trip_id, method = MATCH_EXACT, alias_hit, "P2"
+                elif trip is not None and trip["carrier_id"] != carrier:
+                    state = MATCH_CONFLICT  # CARRIER_CONFLICT：编号存在但主体不符
+                elif alias_hit is not None:
+                    state = MATCH_CONFLICT
                 else:
-                    stats["unmatched"] += 1
+                    # P3 候选：同承运商 + 账期内（仅建议，不自动绑定）
+                    for tid, trip in sorted(trips.items()):
+                        if trip["carrier_id"] != carrier:
+                            continue
+                        dep = instant(trip["departed_at"])
+                        if period_from <= dep < period_to:
+                            candidates.append(tid)
+                    if candidates:
+                        state = MATCH_AMBIGUOUS
+            if line["charge_code"] not in ("BASE", "WAIT", "TOLL"):
+                state = MATCH_OUT_OF_SCOPE
+            self.db.conn.execute(
+                "INSERT OR REPLACE INTO match_assignments (case_id, bill_line_id,"
+                " trip_id, occurrence_id, method, state, decided_by, decided_at,"
+                " candidates, version) VALUES (?,?,?,?,?,?,?,?,?,1)",
+                (case_id, line["line_id"], trip_id, line["occurrence_id"], method,
+                 state, "system", now, json.dumps(candidates)))
+            if state == MATCH_EXACT:
+                stats["assigned"] += 1
+            elif state == MATCH_AMBIGUOUS:
+                stats["ambiguous"] += 1
+                stats["candidates"][line["line_id"]] = candidates
+            elif state == MATCH_CONFLICT:
+                stats["conflict"] += 1
+            elif state == MATCH_OUT_OF_SCOPE:
+                stats["out_of_scope"] += 1
+            else:
+                stats["unmatched"] += 1
         return stats
 
     def apply_manual_match(self, case_id: str, bill_line_id: str, trip_id: str,

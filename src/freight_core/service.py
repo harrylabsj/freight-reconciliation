@@ -19,7 +19,7 @@ from .domain import (CASE_DRAFT, CASE_READY, CASE_REVIEW_REQUIRED, CASE_RUNNING,
 from .errors import (AccessDenied, IdempotencyConflict, InvalidInput, NotFound,
                      VersionConflict)
 from .export.service import ExportService
-from .ingest.service import IngestService
+from .ingest.service import IngestService, assets_amount_complete, bill_totals_match, input_digest
 from .mapping.service import MappingService
 from .matching.engine import MatchEngine
 from .money import canonical_hash
@@ -72,33 +72,44 @@ class ReconciliationService:
         self.reconcile = ReconcileEngine(self.db)
         self.reviews = ReviewService(self.db)
         self.exports = ExportService(self.db, self.files)
-        self._jobs: dict[str, threading.Thread] = {}
         self._recover_interrupted_jobs()
 
     def _recover_interrupted_jobs(self) -> None:
-        """启动时清扫崩溃残留：job 线程是进程内的，进程重启后库里仍挂着
-        QUEUED/RUNNING 的 job 永远等不到终态。一律标记 FAILED(RUN_INTERRUPTED)
-        并给出恢复动作；卡在 RUNNING 的案件回到 READY，可立即重跑。
-        输入由摘要冻结，重跑是确定性的（§16.1）。
-        """
+        cases = self.db.conn.execute(
+            "SELECT DISTINCT case_id FROM jobs WHERE workspace_id=? AND status IN (?, ?)",
+            (self.workspace_id, JOB_QUEUED, JOB_RUNNING),
+        ).fetchall()
+        for row in cases:
+            case_id = row["case_id"]
+            lock = self.db.try_case_run_lock(case_id)
+            if lock is None:
+                continue
+            try:
+                with self.db.write():
+                    self._recover_case_jobs(case_id)
+            finally:
+                lock.close()
+
+    def _recover_case_jobs(self, case_id: str) -> None:
+        # The caller holds the case lock and the workspace write transaction.
         now = _now()
-        err = json.dumps({
+        error = {
             "code": "RUN_INTERRUPTED",
-            "message": "connector process exited before the job reached a terminal"
-                       " state; no partial amounts were committed as final",
+            "message": "The connector exited before the job reached a terminal state.",
             "retryable": True,
-            "recovery_action": "call freight_start_run again; inputs are frozen by"
-                               " digest so the re-run is deterministic",
-        }, ensure_ascii=False)
-        with self.db.conn:
-            cur = self.db.conn.execute(
-                "UPDATE jobs SET status=?, error=?, finished_at=?"
-                " WHERE status IN (?, ?)",
-                (JOB_FAILED, err, now, JOB_QUEUED, JOB_RUNNING))
-            if cur.rowcount:
-                self.db.conn.execute(
-                    "UPDATE cases SET status=?, updated_at=? WHERE status=?",
-                    (CASE_READY, now, CASE_RUNNING))
+            "recovery_action": "Call freight_start_run again to retry with the current inputs.",
+        }
+        updated = self.db.conn.execute(
+            "UPDATE jobs SET status=?, error=?, finished_at=?"
+            " WHERE case_id=? AND workspace_id=? AND status IN (?, ?)",
+            (JOB_FAILED, json.dumps(error), now, case_id, self.workspace_id,
+             JOB_QUEUED, JOB_RUNNING),
+        ).rowcount
+        if updated:
+            self.db.conn.execute(
+                "UPDATE cases SET status=?, updated_at=? WHERE id=? AND status=?",
+                (CASE_READY, now, case_id, CASE_RUNNING),
+            )
 
     def close(self) -> None:
         self.db.close()
@@ -195,23 +206,32 @@ class ReconciliationService:
     def freight_prepare_rate_rules(self, case_id: str,
                                    expected_revision: int | None = None, **_) -> dict:
         """把已导入（DRAFT）的费率规则打包为待确认束：重叠/区间/公式检查不通过则拒绝。"""
-        self._require_case(case_id, expected_revision)
-        drafts = [dict(r) for r in self.db.conn.execute(
-            "SELECT * FROM rate_rules WHERE case_id=? AND status='DRAFT'",
-            (case_id,)).fetchall()]
+        case = self._require_case(case_id, expected_revision)
+        drafts = self._draft_rules(case_id)
         if not drafts:
             raise InvalidInput("no draft rules to prepare; import a rates file first")
-        docs = [self.rules._row_to_doc(r) for r in drafts]
-        overlaps = self.rules.check_overlaps(docs)
+        digest = canonical_hash(drafts)
+        count = len(drafts)
+        self._check_rule_overlaps(case_id, drafts)
+        req_id, _ = self._new_confirmation(
+            "rule_bundle", case_id, digest,
+            {"rule_count": count, "case_revision": case["case_revision"]},
+        )
+        return {"confirmation_id": req_id, "rule_count": count, "bundle_digest": digest,
+                "confirm_route": f"/admin/confirmations/{req_id}/confirm"}
+
+    def _draft_rules(self, case_id: str) -> list[dict]:
+        return [dict(row) for row in self.db.conn.execute(
+            "SELECT * FROM rate_rules WHERE case_id=? AND status='DRAFT' ORDER BY rule_id, version",
+            (case_id,),
+        )]
+
+    def _check_rule_overlaps(self, case_id: str, drafts: list[dict]) -> None:
+        proposed = [self.rules._row_to_doc(row) for row in drafts]
+        overlaps = self.rules.check_overlaps(self.rules.load_confirmed(case_id) + proposed)
         if overlaps:
             raise InvalidInput(f"rule intervals overlap: {overlaps}", field_path="rules",
                                recovery_action="fix effective ranges to be non-overlapping")
-        digest = self.rules.bundle_digest(docs)
-        req_id, nonce = self._new_confirmation("rule_bundle", case_id, digest,
-                                               {"rule_count": len(docs)})
-        return {"confirmation_id": req_id, "rule_count": len(docs),
-                "bundle_digest": digest,
-                "confirm_route": f"/admin/confirmations/{req_id}/confirm"}
 
     def freight_list_match_candidates(self, case_id: str, cursor: str | None = None,
                                       limit: int = 50, **_) -> dict:
@@ -259,53 +279,96 @@ class ReconciliationService:
     def freight_start_run(self, case_id: str, expected_revision: int | None = None,
                           idempotency_key: str | None = None,
                           supersedes_run_id: str | None = None, **_) -> dict:
-        case = self._require_case(case_id, expected_revision)
+        self._require_case(case_id)
         digest = canonical_hash({"case": case_id, "supersedes": supersedes_run_id})
         if idempotency_key:
-            existing = self._idem_lookup("start_run", idempotency_key, digest)
-            if existing:
-                return existing
-        job_id = _new_id("JOB")
-        now = _now()
-        with self.db.conn:
-            self.db.conn.execute(
-                "INSERT INTO jobs (id, case_id, workspace_id, operation, status,"
-                " idempotency_key, request_digest, payload, created_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
-                (job_id, case_id, self.workspace_id, "start_run", JOB_QUEUED,
-                 idempotency_key, digest,
-                 json.dumps({"supersedes_run_id": supersedes_run_id}), now))
-            self.db.conn.execute(
-                "UPDATE cases SET status=?, updated_at=? WHERE id=?",
-                (CASE_RUNNING, now, case_id))
+            replay = self._run_replay(idempotency_key, digest)
+            if replay:
+                return replay
+        lock = self.db.try_case_run_lock(case_id, timeout=0.05)
+        if lock is None:
             if idempotency_key:
-                self._idem_store("start_run", idempotency_key, digest, job_id)
-        thread = threading.Thread(target=self._execute_run_job, args=(job_id, case),
-                                  daemon=True)
-        self._jobs[job_id] = thread
-        thread.start()
-        return {"job_id": job_id, "status": JOB_QUEUED,
-                "note": "import/re-run returns job_id; poll freight_get_job (§18.2)"}
+                replay = self._run_replay(idempotency_key, digest)
+                if replay:
+                    return replay
+            raise VersionConflict("case already has an active reconciliation; poll its job")
+        started = False
+        try:
+            with self.db.write():
+                self._require_case(case_id, expected_revision)
+                if idempotency_key:
+                    replay = self._run_replay(idempotency_key, digest)
+                    if replay:
+                        return replay
+                if supersedes_run_id is not None and self._case_of(supersedes_run_id) != case_id:
+                    raise InvalidInput("superseded run must belong to this case")
+                self._recover_case_jobs(case_id)
+                job_id = _new_id("JOB")
+                now = _now()
+                response = {"job_id": job_id, "status": JOB_QUEUED,
+                            "note": "Poll freight_get_job for the reconciliation result."}
+                self.db.conn.execute(
+                    "INSERT INTO jobs (id, case_id, workspace_id, operation, status,"
+                    " idempotency_key, request_digest, payload, created_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?)",
+                    (job_id, case_id, self.workspace_id, "start_run", JOB_QUEUED, idempotency_key,
+                     digest, json.dumps({"supersedes_run_id": supersedes_run_id}), now),
+                )
+                self.db.conn.execute(
+                    "UPDATE cases SET status=?, updated_at=? WHERE id=?", (CASE_RUNNING, now, case_id),
+                )
+                if idempotency_key:
+                    self._idem_store("start_run", idempotency_key, digest, response)
+            thread = threading.Thread(target=self._execute_run_job,
+                                      args=(job_id, case_id, supersedes_run_id, lock), daemon=True)
+            try:
+                thread.start()
+            except RuntimeError as exc:
+                self._fail_run_job(job_id, case_id, str(exc))
+                raise
+            started = True
+            return response
+        finally:
+            if not started:
+                lock.close()
 
-    def _execute_run_job(self, job_id: str, case: dict) -> None:
+    def _run_replay(self, idempotency_key: str, digest: str) -> dict | None:
+        existing = self._idem_lookup("start_run", idempotency_key, digest)
+        if isinstance(existing, str):  # v0.4.1 stored only the job ID.
+            job = self.freight_get_job(existing)
+            return {"job_id": existing, "status": job["status"]}
+        return existing
+
+    def _execute_run_job(self, job_id: str, case_id: str, supersedes_run_id: str | None, lock) -> None:
         try:
             with self.db.conn:
                 self.db.conn.execute("UPDATE jobs SET status=?, started_at=? WHERE id=?",
                                      (JOB_RUNNING, _now(), job_id))
-            run = self._do_run(case["id"])
-            final_status = JOB_SUCCEEDED if run["status"] == RUN_SUCCEEDED else JOB_PARTIAL
-            with self.db.conn:
+            with self.db.write():
+                run = self._do_run(case_id, supersedes_run_id)
+                final_status = JOB_SUCCEEDED if run["status"] == RUN_SUCCEEDED else JOB_PARTIAL
                 self.db.conn.execute(
-                    "UPDATE jobs SET status=?, result=?, finished_at=? WHERE id=?",
-                    (final_status, json.dumps({"run_id": run["run_id"],
-                                               "status": run["status"]}),
-                     _now(), job_id))
-        except Exception as exc:  # noqa: BLE001 — job 失败要落库而不是让线程静默死掉
-            with self.db.conn:
-                self.db.conn.execute(
-                    "UPDATE jobs SET status=?, error=?, finished_at=? WHERE id=?",
-                    (JOB_FAILED, json.dumps({"code": "RUN_FAILED", "message": str(exc)}),
-                     _now(), job_id))
+                    "UPDATE jobs SET status=?, result=?, error=NULL, finished_at=? WHERE id=?",
+                    (final_status, json.dumps({"run_id": run["run_id"], "status": run["status"]}),
+                     _now(), job_id),
+                )
+        except Exception as exc:  # A failed calculation must reach a terminal state.
+            self._fail_run_job(job_id, case_id, str(exc))
+        finally:
+            lock.close()
+            self.db.close()
+
+    def _fail_run_job(self, job_id: str, case_id: str, message: str) -> None:
+        now = _now()
+        with self.db.write():
+            self.db.conn.execute(
+                "UPDATE jobs SET status=?, error=?, finished_at=? WHERE id=?",
+                (JOB_FAILED, json.dumps({"code": "RUN_FAILED", "message": message}), now, job_id),
+            )
+            self.db.conn.execute(
+                "UPDATE cases SET status=?, updated_at=? WHERE id=? AND status=?",
+                (CASE_READY, now, case_id, CASE_RUNNING),
+            )
 
     def _do_run(self, case_id: str, supersedes_run_id: str | None = None) -> dict:
         case = self._require_case(case_id)
@@ -317,17 +380,11 @@ class ReconciliationService:
             supersedes = row[0] if row else None
         assets = [dict(r) for r in self.db.conn.execute(
             "SELECT * FROM assets WHERE case_id=?", (case_id,)).fetchall()]
-        input_digest = canonical_hash(
-            sorted(({"id": a["id"], "sha256": a["sha256"], "kind": a["kind"]}
-                    for a in assets), key=lambda x: x["id"]))
+        source_digest = input_digest(assets)
         mapping_digest = canonical_hash([
             self.mappings.get_confirmed(case_id, k) or {}
             for k in ("bill", "trips", "rates", "waiting", "receipts", "pod")])
-        amount_complete = self.ingest.case_amount_complete(case_id) and all(
-            a["declared_total_minor"] is None
-            or a["declared_total_minor"] == a["parsed_total_minor"] for a in assets)
-
-        match_stats = self.matching.run(case_id, case)
+        self.matching.run(case_id, case)
         assignments = [dict(r) for r in self.db.conn.execute(
             "SELECT * FROM match_assignments WHERE case_id=?", (case_id,)).fetchall()]
         matching_digest = canonical_hash(sorted(
@@ -342,118 +399,128 @@ class ReconciliationService:
         groups, out_of_scope = self.reconcile.build_groups(case, pod_index_provided)
         outcome = self.reconcile.reconcile_all(groups, rules, out_of_scope)
         summary, results = outcome["summary"], outcome["results"]
+        totals_match = bill_totals_match(self.db.conn, case_id, assets, summary)
+        amount_complete = assets_amount_complete(assets) and totals_match
         unresolved_line_count = summary["bill_line_count"] - summary["comparable_line_count"]
 
         run_id = _new_id("RUN")
         now = _now()
         history_note = self._history_note(case)
-        with self.db.conn:
+        self.db.conn.execute(
+            "INSERT INTO runs (run_id, case_id, workspace_id, case_revision,"
+            " rule_bundle_digest, mapping_digest, matching_digest, input_digest,"
+            " engine_version, source_ids, created_at, status, bill_line_count,"
+            " comparable_line_count, unresolved_line_count, out_of_scope_line_count,"
+            " source_signed_total_minor, comparable_billed_minor,"
+            " unresolved_billed_minor, out_of_scope_billed_minor, amount_complete,"
+            " history_coverage_note, supersedes_run_id, summary)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (run_id, case_id, case["workspace_id"], case["case_revision"],
+             rule_bundle_digest, mapping_digest, matching_digest, source_digest,
+             ENGINE_VERSION, json.dumps([a["id"] for a in assets]), now,
+             RUN_SUCCEEDED if amount_complete else RUN_PARTIAL,
+             summary["bill_line_count"], summary["comparable_line_count"],
+             unresolved_line_count,
+             summary["out_of_scope_line_count"],
+             summary["source_signed_total_minor"], summary["comparable_billed_minor"],
+             summary["unresolved_billed_minor"], summary["out_of_scope_billed_minor"],
+             1 if amount_complete else 0, history_note, supersedes,
+             json.dumps(summary)))
+        self.db.conn.execute(
+            "INSERT INTO run_rule_snapshots (run_id, rules) VALUES (?, ?)",
+            (run_id, json.dumps(rules, ensure_ascii=False)),
+        )
+        if not totals_match:
             self.db.conn.execute(
-                "INSERT INTO runs (run_id, case_id, workspace_id, case_revision,"
-                " rule_bundle_digest, mapping_digest, matching_digest, input_digest,"
-                " engine_version, source_ids, created_at, status, bill_line_count,"
-                " comparable_line_count, unresolved_line_count, out_of_scope_line_count,"
-                " source_signed_total_minor, comparable_billed_minor,"
-                " unresolved_billed_minor, out_of_scope_billed_minor, amount_complete,"
-                " history_coverage_note, supersedes_run_id, summary)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (run_id, case_id, case["workspace_id"], case["case_revision"],
-                 rule_bundle_digest, mapping_digest, matching_digest, input_digest,
-                 ENGINE_VERSION, json.dumps([a["id"] for a in assets]), now,
-                 RUN_SUCCEEDED if amount_complete else RUN_PARTIAL,
-                 summary["bill_line_count"], summary["comparable_line_count"],
-                 unresolved_line_count,
-                 summary["out_of_scope_line_count"],
-                 summary["source_signed_total_minor"], summary["comparable_billed_minor"],
-                 summary["unresolved_billed_minor"], summary["out_of_scope_billed_minor"],
-                 1 if amount_complete else 0, history_note, supersedes,
-                 json.dumps(summary)))
-            for g in groups:
-                self.db.conn.execute(
-                    "INSERT INTO charge_groups (run_id, group_id, workspace_id,"
-                    " carrier_id, trip_id, service_leg_id, charge_code, occurrence_id,"
-                    " currency, amount_basis, service_time, route_id, vehicle_class,"
-                    " match_state, trip_status, pod_state, billed_minor, line_ids, event,"
-                    " rules) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (run_id, g["group_id"], g["workspace_id"], g["carrier_id"],
-                     g["trip_id"], g["service_leg_id"], g["charge_code"],
-                     g["occurrence_id"], g["currency"], g["amount_basis"],
-                     g["service_time"], g["route_id"], g["vehicle_class"],
-                     g["match_state"], g["trip_status"], g["pod_state"],
-                     g["billed_minor"], json.dumps([b["line_id"] for b in g["bill_lines"]]),
-                     json.dumps(g["event"]), json.dumps([])))
-                res = next(r for r in results if r["group_id"] == g["group_id"])
-                self.db.conn.execute(
-                    "INSERT INTO results (run_id, group_id, comparison_status,"
-                    " evidence_status, billed_minor, expected_minor, delta_minor,"
-                    " rule_ref, issues, trace, source_refs, result_digest)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (run_id, g["group_id"], res["comparison_status"],
-                     res["evidence_status"], res["billed_minor"], res["expected_minor"],
-                     res["delta_minor"], res["rule_ref"], json.dumps(res["issues"]),
-                     json.dumps(res["trace"]), json.dumps(res["source_refs"]),
-                     res["result_digest"]))
-                for code in res["issues"]:
-                    self.db.conn.execute(
-                        "INSERT INTO issues (run_id, group_id, code, severity, message,"
-                        " evidence) VALUES (?,?,?,?,?,?)",
-                        (run_id, g["group_id"], code,
-                         "high" if code in ("AMOUNT_HIGH", "DUPLICATE_SUSPECT",
-                                            "REVERSAL_INVALID") else "normal",
-                         self._issue_message(code, g),
-                         json.dumps({"source_refs": res["source_refs"],
-                                     "rule_ref": res["rule_ref"]},
-                                    ensure_ascii=False)))
-                for b in g["bill_lines"]:  # 唯一消费：行只归属本 run 的本组
-                    self.db.conn.execute(
-                        "UPDATE bill_lines SET consumption_run=?, consumption_group=?"
-                        " WHERE case_id=? AND line_id=?",
-                        (run_id, g["group_id"], case_id, b["line_id"]))
-            for item in out_of_scope:
-                line = item["line"]
+                "INSERT INTO issues (run_id, group_id, code, severity, message, evidence)"
+                " VALUES (?,?,?,?,?,?)",
+                (run_id, "__case__", "SOURCE_TOTAL_MISMATCH", "high",
+                 "账单无有效明细，或来源行数、金额与核算不一致。只能生成草稿。", "{}"),
+            )
+        for g, res in zip(groups, results, strict=True):
+            self.db.conn.execute(
+                "INSERT INTO charge_groups (run_id, group_id, workspace_id,"
+                " carrier_id, trip_id, service_leg_id, charge_code, occurrence_id,"
+                " currency, amount_basis, service_time, route_id, vehicle_class,"
+                " match_state, trip_status, pod_state, billed_minor, line_ids, event,"
+                " rules) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (run_id, g["group_id"], g["workspace_id"], g["carrier_id"],
+                 g["trip_id"], g["service_leg_id"], g["charge_code"],
+                 g["occurrence_id"], g["currency"], g["amount_basis"],
+                 g["service_time"], g["route_id"], g["vehicle_class"],
+                 g["match_state"], g["trip_status"], g["pod_state"],
+                 g["billed_minor"], json.dumps([b["line_id"] for b in g["bill_lines"]]),
+                 json.dumps(g["event"]), json.dumps([])))
+            self.db.conn.execute(
+                "INSERT INTO results (run_id, group_id, comparison_status,"
+                " evidence_status, billed_minor, expected_minor, delta_minor,"
+                " rule_ref, issues, trace, source_refs, result_digest)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (run_id, g["group_id"], res["comparison_status"],
+                 res["evidence_status"], res["billed_minor"], res["expected_minor"],
+                 res["delta_minor"], res["rule_ref"], json.dumps(res["issues"]),
+                 json.dumps(res["trace"]), json.dumps(res["source_refs"]),
+                 res["result_digest"]))
+            for code in res["issues"]:
                 self.db.conn.execute(
                     "INSERT INTO issues (run_id, group_id, code, severity, message,"
                     " evidence) VALUES (?,?,?,?,?,?)",
-                    (run_id, "__case__", item["issue"], "normal",
-                     f"line {line['line_id']} 排除出本案件运算：{item['issue']}",
-                     json.dumps({"line_id": line["line_id"]})))
+                    (run_id, g["group_id"], code,
+                     "high" if code in ("AMOUNT_HIGH", "DUPLICATE_SUSPECT",
+                                        "REVERSAL_INVALID") else "normal",
+                     self._issue_message(code, g),
+                     json.dumps({"source_refs": res["source_refs"],
+                                 "rule_ref": res["rule_ref"]},
+                                ensure_ascii=False)))
+            for b in g["bill_lines"]:  # 唯一消费：行只归属本 run 的本组
                 self.db.conn.execute(
                     "UPDATE bill_lines SET consumption_run=?, consumption_group=?"
                     " WHERE case_id=? AND line_id=?",
-                    (run_id, "__out_of_scope__", case_id, line["line_id"]))
-            for trip_id in self.reconcile.not_billed_trips(case):  # 反向遗漏（§7.3）
-                self.db.conn.execute(
-                    "INSERT INTO issues (run_id, group_id, code, severity, message,"
-                    " evidence) VALUES (?,?,?,?,?,?)",
-                    (run_id, "__case__", "NOT_BILLED_IN_PROVIDED_SCOPE", "normal",
-                     f"trip {trip_id} 已执行但未出现在所提供账单；提醒跨期确认，不算节省",
-                     json.dumps({"trip_id": trip_id})))
-            parse_failures = self.db.conn.execute(
-                "SELECT COUNT(*) FROM source_rows WHERE case_id=? AND parse_status='FAILED'",
-                (case_id,)).fetchone()[0]
-            if parse_failures:
-                self.db.conn.execute(
-                    "INSERT INTO issues (run_id, group_id, code, severity, message,"
-                    " evidence) VALUES (?,?,?,?,?,?)",
-                    (run_id, "__case__", "PARSE_FAILED", "high",
-                     f"{parse_failures} 行解析失败，相关金额未进入运算",
-                     json.dumps({"count": parse_failures})))
+                    (run_id, g["group_id"], case_id, b["line_id"]))
+        for item in out_of_scope:
+            line = item["line"]
             self.db.conn.execute(
-                "UPDATE cases SET status=?, case_revision=case_revision+1, updated_at=?"
-                " WHERE id=?", (CASE_REVIEW_REQUIRED, now, case_id))
+                "INSERT INTO issues (run_id, group_id, code, severity, message,"
+                " evidence) VALUES (?,?,?,?,?,?)",
+                (run_id, "__case__", item["issue"], "normal",
+                 f"line {line['line_id']} 排除出本案件运算：{item['issue']}",
+                 json.dumps({"line_id": line["line_id"]})))
             self.db.conn.execute(
-                "INSERT INTO audit_events (at, actor_id, event, case_id, run_id, detail)"
-                " VALUES (?,?,?,?,?,?)",
-                (now, self.actor_id, "run_completed", case_id, run_id,
-                 json.dumps({"net_difference_minor": summary["net_difference_minor"]})))
+                "UPDATE bill_lines SET consumption_run=?, consumption_group=?"
+                " WHERE case_id=? AND line_id=?",
+                (run_id, "__out_of_scope__", case_id, line["line_id"]))
+        for trip_id in self.reconcile.not_billed_trips(case):  # 反向遗漏（§7.3）
+            self.db.conn.execute(
+                "INSERT INTO issues (run_id, group_id, code, severity, message,"
+                " evidence) VALUES (?,?,?,?,?,?)",
+                (run_id, "__case__", "NOT_BILLED_IN_PROVIDED_SCOPE", "normal",
+                 f"trip {trip_id} 已执行但未出现在所提供账单；提醒跨期确认，不算节省",
+                 json.dumps({"trip_id": trip_id})))
+        parse_failures = self.db.conn.execute(
+            "SELECT COUNT(*) FROM source_rows WHERE case_id=? AND parse_status='FAILED'",
+            (case_id,)).fetchone()[0]
+        if parse_failures:
+            self.db.conn.execute(
+                "INSERT INTO issues (run_id, group_id, code, severity, message,"
+                " evidence) VALUES (?,?,?,?,?,?)",
+                (run_id, "__case__", "PARSE_FAILED", "high",
+                 f"{parse_failures} 行解析失败，相关金额未进入运算",
+                 json.dumps({"count": parse_failures})))
+        self.db.conn.execute(
+            "UPDATE cases SET status=?, case_revision=case_revision+1, updated_at=?"
+            " WHERE id=?", (CASE_REVIEW_REQUIRED, now, case_id))
+        self.db.conn.execute(
+            "INSERT INTO audit_events (at, actor_id, event, case_id, run_id, detail)"
+            " VALUES (?,?,?,?,?,?)",
+            (now, self.actor_id, "run_completed", case_id, run_id,
+             json.dumps({"net_difference_minor": summary["net_difference_minor"]})))
         stale = self.reviews.mark_stale_for_run(case_id, run_id)
         if stale:
-            with self.db.conn:
-                self.db.conn.execute(
-                    "INSERT INTO audit_events (at, actor_id, event, case_id, run_id,"
-                    " detail) VALUES (?,?,?,?,?,?)",
-                    (_now(), self.actor_id, "decisions_stale", case_id, run_id,
-                     json.dumps({"stale": stale})))
+            self.db.conn.execute(
+                "INSERT INTO audit_events (at, actor_id, event, case_id, run_id,"
+                " detail) VALUES (?,?,?,?,?,?)",
+                (_now(), self.actor_id, "decisions_stale", case_id, run_id,
+                 json.dumps({"stale": stale})))
         run = dict(self.db.conn.execute("SELECT * FROM runs WHERE run_id=?",
                                         (run_id,)).fetchone())
         run["summary"] = summary
@@ -573,10 +640,15 @@ class ReconciliationService:
         return self.reviews.prepare(self.workspace_id, case_id, run_id, group_id,
                                     decision, reason, self.actor_id)
 
-    def freight_prepare_export(self, case_id: str, run_id: str, purpose: str,
-                               projection: str = "carrier", **_) -> dict:
+    def freight_prepare_export(self, case_id: str | None = None, run_id: str | None = None,
+                               purpose: str | None = None, projection: str = "carrier",
+                               mode: str | None = None, **_) -> dict:
+        if not run_id or not purpose:
+            raise InvalidInput("run_id and export purpose are required")
+        if case_id is None:
+            case_id = self._case_of(run_id)
         return self.exports.prepare_export(self.workspace_id, case_id, run_id, purpose,
-                                           self.actor_id, projection)
+                                           self.actor_id, projection, mode)
 
     # ---------------------------------------------------------------- 管理确认
     def admin_confirm(self, confirmation_id: str, nonce: str | None = None) -> dict:
@@ -586,8 +658,10 @@ class ReconciliationService:
         """
         req = self.db.conn.execute(
             "SELECT * FROM confirmation_requests WHERE id=?", (confirmation_id,)).fetchone()
-        if req is None:
+        if req is None or req["workspace_id"] != self.workspace_id:
             raise NotFound("confirmation request not found")
+        if nonce is not None and nonce != req["nonce"]:
+            raise InvalidInput("confirmation nonce mismatch")
         if nonce is None:
             nonce = req["nonce"]
         if req["status"] == "CONFIRMED":
@@ -599,7 +673,7 @@ class ReconciliationService:
             out = self.mappings.confirm(payload["mapping_version_id"], self.actor_id,
                                         confirmation_id)
         elif kind == "rule_bundle":
-            out = self._confirm_rules(req, payload, now)
+            return self._confirm_rules(req, payload, now)
         elif kind == "match":
             out = self.matching.apply_manual_match(req["case_id"],
                                                    payload["bill_line_id"],
@@ -608,7 +682,7 @@ class ReconciliationService:
         elif kind == "review":
             out = self.reviews.confirm(confirmation_id, self.actor_id, nonce)
         elif kind == "export":
-            out = self.exports.release_export(confirmation_id, self.actor_id, nonce)
+            return self.exports.release_export(confirmation_id, self.actor_id, nonce)
         elif kind == "freeze":
             out = self.exports.freeze_run(self.workspace_id, req["case_id"],
                                           payload["run_id"], self.actor_id)
@@ -627,12 +701,28 @@ class ReconciliationService:
 
     def _confirm_rules(self, req, payload, now: str) -> dict:
         case_id = req["case_id"]
-        case = self._require_case(case_id)
-        with self.db.conn:
-            self.db.conn.execute(
-                "UPDATE rate_rules SET confirmed=1, status=?, confirmation_ref=?,"
-                " workspace_id=? WHERE case_id=? AND status='DRAFT'",
-                (OBJECT_CONFIRMED, req["id"], case["workspace_id"], case_id))
+        with self.db.write():
+            current = self.db.conn.execute(
+                "SELECT status FROM confirmation_requests WHERE id=?", (req["id"],),
+            ).fetchone()
+            if current["status"] == "CONFIRMED":
+                return {"id": req["id"], "status": "CONFIRMED", "idempotent": True}
+            case = self._require_case(case_id)
+            drafts = self._draft_rules(case_id)
+            if (case["case_revision"] != payload.get("case_revision")
+                    or len(drafts) != payload["rule_count"]
+                    or canonical_hash(drafts) != req["object_digest"]):
+                raise VersionConflict(
+                    "rate confirmation is stale; prepare the current rate rules again",
+                    recovery_action="call freight_prepare_rate_rules and review the new confirmation",
+                )
+            self._check_rule_overlaps(case_id, drafts)
+            self.db.conn.executemany(
+                "UPDATE rate_rules SET confirmed=1, status=?, confirmation_ref=?"
+                " WHERE case_id=? AND rule_id=? AND version=? AND status='DRAFT'",
+                [(OBJECT_CONFIRMED, req["id"], case_id, row["rule_id"], row["version"])
+                 for row in drafts],
+            )
             self.db.conn.execute(
                 "UPDATE confirmation_requests SET status='CONFIRMED', actor_id=?,"
                 " confirmed_at=? WHERE id=?", (self.actor_id, now, req["id"]))
@@ -643,10 +733,8 @@ class ReconciliationService:
                 "INSERT INTO audit_events (at, actor_id, event, case_id, detail)"
                 " VALUES (?,?,?,?,?)",
                 (now, self.actor_id, "rule_activated", case_id,
-                 json.dumps({"bundle_digest": req["object_digest"],
-                             "rule_count": payload.get("rule_count")})))
-        return {"bundle_digest": req["object_digest"],
-                "rule_count": payload.get("rule_count"), "confirmed": True}
+                 json.dumps({"bundle_digest": req["object_digest"], "rule_count": len(drafts)})))
+        return {"bundle_digest": req["object_digest"], "rule_count": len(drafts), "confirmed": True}
 
     def admin_confirm_freeze(self, case_id: str, run_id: str) -> dict:
         digest = canonical_hash({"freeze": run_id})
@@ -709,7 +797,6 @@ class ReconciliationService:
             " idempotency_key, request_digest, response_ref, created_at)"
             " VALUES (?,?,?,?,?,?)",
             (self.workspace_id, operation, key, digest, json.dumps(response), _now()))
-        self.db.conn.commit()
 
     @staticmethod
     def _limit(limit: int) -> int:

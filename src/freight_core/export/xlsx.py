@@ -38,10 +38,21 @@ def _fmt_ts(iso: str | None) -> str | None:
         return iso
 
 
+def _export_summary(summary: dict, carrier_view: bool) -> dict:
+    if not carrier_view or not summary.get("out_of_scope_line_count"):
+        return summary
+    return {
+        **summary,
+        "bill_line_count": summary["bill_line_count"] - summary["out_of_scope_line_count"],
+        "source_signed_total_minor": (summary["comparable_billed_minor"]
+                                      + summary["unresolved_billed_minor"]),
+        "abs_total_billed_minor": None,
+    }
+
+
 def build_workbook(run: dict, results: list[dict], groups: list[dict],
-                   issues: list[dict], decisions: list[dict], assets: list[dict],
-                   rules: list[dict], run_history: list[dict],
-                   case: dict) -> bytes:
+                   decisions: list[dict], assets: list[dict], rules: list[dict],
+                   run_history: list[dict], case: dict, *, draft: bool, carrier_view: bool) -> bytes:
     from openpyxl import Workbook
     wb = Workbook()
     wb.remove(wb.active)
@@ -52,7 +63,7 @@ def build_workbook(run: dict, results: list[dict], groups: list[dict],
         for row in rows:
             ws.append([safe_cell(v) for v in row])
 
-    summary = json.loads(run["summary"]) if run["summary"] else {}
+    summary = _export_summary(json.loads(run["summary"]), carrier_view)
     coverage = {
         "可比组数": summary.get("comparable_group_count", 0),
         "组数": summary.get("group_count", 0),
@@ -65,8 +76,9 @@ def build_workbook(run: dict, results: list[dict], groups: list[dict],
                if coverage["金额覆盖分母(绝对值分)"] else None)
     overview = [
         ["案件", case["id"], "账期", f'{case["period_from"]} ~ {case["period_to"]}'],
-        ["主体工作区", case["workspace_id"], "承运商", case["carrier_id"]],
+        ["主体工作区", None if carrier_view else case["workspace_id"], "承运商", case["carrier_id"]],
         ["run", run["run_id"], "状态", run["status"]],
+        ["导出用途", "草稿，仅供内部复核" if draft else "已冻结核对材料"],
         ["账单净额(分)", summary.get("source_signed_total_minor"), "金额完整性",
          "完整" if run["amount_complete"] else "不完整：存在解析失败或合计不平"],
         ["可比账单(分)", summary.get("comparable_billed_minor"), "应计(分)",
@@ -75,14 +87,15 @@ def build_workbook(run: dict, results: list[dict], groups: list[dict],
          summary.get("negative_difference_minor")],
         ["净差额(分)", summary.get("net_difference_minor"), "不可比账单(分)",
          summary.get("unresolved_billed_minor")],
-        ["明确排除(分)", summary.get("out_of_scope_billed_minor"), "排除行数",
-         summary.get("out_of_scope_line_count")],
         ["可比行覆盖", f'{coverage["可比账单行"]}/{coverage["账单行"]}', "金额覆盖",
          f"{cov_pct:.2%}" if cov_pct is not None else "未知"],
         ["未解决组数", sum(1 for r in results if r["comparison_status"] != "COMPARABLE"),
          "历史覆盖说明", run["history_coverage_note"]],
-        ["上一版run", run["supersedes_run_id"], "", ""],
+        ["上一版run", None if carrier_view else run["supersedes_run_id"], "", ""],
     ]
+    if not carrier_view:
+        overview.append(["明确排除(分)", summary.get("out_of_scope_billed_minor"), "排除行数",
+                         summary.get("out_of_scope_line_count")])
     add_sheet(SHEET_NAMES[0], ["项目", "值", "项目2", "值2"], overview)
 
     line_rows = []
@@ -162,21 +175,25 @@ def build_workbook(run: dict, results: list[dict], groups: list[dict],
     return buf.getvalue()
 
 
-def build_markdown(run: dict, summary: dict, case: dict, unresolved: int) -> str:
+def build_markdown(run: dict, summary: dict, case: dict, unresolved: int, *,
+                   draft: bool, carrier_view: bool) -> str:
+    summary = _export_summary(summary, carrier_view)
     cov_den = summary.get("abs_total_billed_minor", 0)
     cov_num = summary.get("abs_comparable_billed_minor", 0)
     cov = f"{cov_num / cov_den:.2%}" if cov_den else "未知"
+    excluded = "" if carrier_view else f" / 明确排除 {summary.get('out_of_scope_billed_minor', 0) / 100:.2f}"
     lines = [
         "# 海纳·运费对账 — 核对材料",
+        "",
+        "草稿，仅供内部复核。" if draft else "已冻结核对材料。",
         "",
         f"- 案件：{case['id']}（{case['period_from']} ~ {case['period_to']}，"
         f"承运商 {case['carrier_id']}）",
         f"- 运行版本：{run['run_id']}（状态 {run['status']}）",
         f"- 账单净额：{summary.get('source_signed_total_minor', 0) / 100:.2f} 元"
         f"（可比 {summary.get('comparable_billed_minor', 0) / 100:.2f} / "
-        f"不可比 {summary.get('unresolved_billed_minor', 0) / 100:.2f} / "
-        f"明确排除 {summary.get('out_of_scope_billed_minor', 0) / 100:.2f}）",
-        f"- 按当前已确认合同规则计算：正向差额 "
+        f"不可比 {summary.get('unresolved_billed_minor', 0) / 100:.2f}{excluded}）",
+        f"- 按此运行采用的已确认合同规则计算：正向差额 "
         f"{summary.get('positive_difference_minor', 0) / 100:.2f} 元，反向差额 "
         f"{summary.get('negative_difference_minor', 0) / 100:.2f} 元，净差额 "
         f"{summary.get('net_difference_minor', 0) / 100:.2f} 元。",

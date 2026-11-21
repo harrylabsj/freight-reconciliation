@@ -6,7 +6,10 @@
 """
 from __future__ import annotations
 
+import hashlib
 import sqlite3
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 SCHEMA = """
@@ -190,6 +193,10 @@ CREATE TABLE IF NOT EXISTS runs (
   supersedes_run_id TEXT,
   summary TEXT
 );
+CREATE TABLE IF NOT EXISTS run_rule_snapshots (
+  run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+  rules TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS charge_groups (
   run_id TEXT NOT NULL,
   group_id TEXT NOT NULL,
@@ -331,15 +338,47 @@ class Database:
     def __init__(self, path: str | Path):
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
+        self._local = threading.local()
         self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA foreign_keys=ON")
-        self.conn.executescript(SCHEMA)
-        self.conn.commit()
+        self.migrate()
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self.path, timeout=30)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys=ON")
+            self._local.conn = conn
+        return conn
+
+    @contextmanager
+    def write(self):
+        with self.conn as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+
+    def try_case_run_lock(self, case_id: str, timeout: float = 0) -> sqlite3.Connection | None:
+        # A separate SQLite lock is held from submission to completion without
+        # holding the workspace write lock. The OS releases it on process exit.
+        lock_dir = Path(self.path).parent / "run-locks"
+        lock_dir.mkdir(exist_ok=True)
+        key = hashlib.sha256(case_id.encode()).hexdigest()
+        conn = sqlite3.connect(lock_dir / f"{key}.db", timeout=timeout, check_same_thread=False)
+        try:
+            conn.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as exc:
+            conn.close()
+            if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                return None
+            raise
+        return conn
 
     def close(self) -> None:
-        self.conn.close()
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.close()
+            del self._local.conn
 
     def __enter__(self) -> "Database":
         return self
@@ -348,6 +387,6 @@ class Database:
         self.close()
 
     def migrate(self) -> None:
-        """升级用显式迁移器，不静默猜兼容（§13）。当前所有版本均为 0.1.0 初始 schema。"""
+        """Create missing tables and indexes without rewriting historical rows."""
         self.conn.executescript(SCHEMA)
         self.conn.commit()
