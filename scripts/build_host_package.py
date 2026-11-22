@@ -3,7 +3,7 @@
 
 产出 dist/host-plugin/freight-reconciliation/，布局对齐平台包格式：
   .codebuddy-plugin/plugin.json   平台清单（expertType=agent）
-  .mcp.json                       本地 stdio 连接器（${CODEBUDDY_PLUGIN_ROOT} 自定位）
+  .mcp.json                       本地 stdio 连接器（Node 启动器解析已安装的专家目录）
   agents/freight-reconciliation.md 专家正文（frontmatter+正文）
   skills/<三技能>/SKILL.md
   engine/freight_core/            Core 副本（打包后自包含）
@@ -31,7 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "dist" / "host-plugin" / "freight-reconciliation"
 NAME = "freight-reconciliation"
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 
 LEAK_PATTERNS = ("/Users/", "REPLACE_WITH_", "HANDOFF_DELTA", "MANIFEST.sha256")
 
@@ -74,7 +74,7 @@ def build() -> None:
     agent_body = agent_body.split("# 海纳·物流专家（专家正文）", 1)[1]
     agent_md = f"""---
 name: {NAME}
-description: Payer-side freight reconciliation expert: import, deterministic re-calculation, evidence-linked differences. Not a payment approver.
+description: "Payer-side freight reconciliation expert: import, deterministic re-calculation, evidence-linked differences. Not a payment approver."
 displayName:
   zh: 海纳·物流专家
   en: Haina · Logistics Expert
@@ -190,12 +190,14 @@ skills:
         "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%~dp0mcp-stdio.ps1\" %*\r\n",
         encoding="utf-8")
 
-    # 5) .mcp.json（stdio，自定位）
+    # 5) 桌面依赖连接卡片直接执行 command。内联启动器可在缺少插件根环境变量时定位包。
+    bootstrap = (expert / "connector" / "mcp-bootstrap.cjs").read_text(encoding="utf-8")
     (OUT / ".mcp.json").write_text(json.dumps({
         "mcpServers": {NAME: {
             "type": "stdio",
-            "command": "${CODEBUDDY_PLUGIN_ROOT}/scripts/mcp-stdio.sh",
-            "args": [],
+            "command": "node",
+            "args": ["-e", bootstrap, NAME, VERSION],
+            "runtime": {"type": "node", "version": "22"},
             "env": {},
             "defer_loading": False,
         }}}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -247,7 +249,7 @@ skills:
         "勿手改。需要 Python 3.11+。首次使用先在本机安装锁定依赖：\n\n"
         "```bash\npython3 -m venv ~/.cache/freight-reconciliation/venv\n"
         "~/.cache/freight-reconciliation/venv/bin/pip install -r requirements.txt\n```\n\n"
-        "连接器由 .mcp.json 启动。本地人工确认页需单独启动：\n\n"
+        "连接器由 .mcp.json 和宿主的 Node.js 启动。本地人工确认页需单独启动：\n\n"
         "```bash\nread -s -p '管理页口令: ' FREIGHT_ADMIN_TOKEN; echo\n"
         "export FREIGHT_ADMIN_TOKEN\n./scripts/admin-local.sh\n```\n\n"
         "随后访问 http://127.0.0.1:8765/。连接器与管理页须使用同一"
