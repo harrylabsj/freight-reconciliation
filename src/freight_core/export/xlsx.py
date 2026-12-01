@@ -11,17 +11,45 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from .. import DISPLAY_TZ
+from ..reconcile.sources import PRICE_UNITS, RunSourceRows, location_text
 
 SHEET_NAMES = ["总览", "逐行台账", "核算组", "待核差异", "待补证", "待匹配", "规则引用",
                "复核记录", "版本变化", "来源清单"]
 
 _INJECTION_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
+# Evidence and price comparability are independent axes in the reconciliation contract.
+_EVIDENCE_NOTES = {
+    "COMPLETE": "履约与费用凭证未标记缺漏，适用费率另行核对",
+    "MISSING": "履约或费用凭证有缺项",
+    "CONFLICT": "履约或费用凭证存在冲突",
+}
+_MATERIAL_ACTIONS = {
+    "RATE_NOT_FOUND": "补充服务日对应线路、车型、费用项的合同费率表及生效日期，并确认条款。",
+    "RATE_AMBIGUOUS": "核对重叠费率条款和适用日期，确认这一笔应使用的版本。",
+    "RULE_UNCONFIRMED": "请经办人核对并确认本笔适用的合同费率条款。",
+    "BASIS_MISMATCH": "补齐账单与合同中的币种、含税或未税口径，并逐项核对。",
+    "MISSING_RECEIPT": "补充该车次和费用事件的有效票据，核对票面金额与事件编号。",
+    "WAIT_EVIDENCE_INVALID": "补充等待事件的进出场时间和对应记录，并核对时间顺序。",
+    "MISSING_POD": "补充与该车次对应的签收或履约凭证。",
+    "POD_CONFLICT": "核对互相矛盾的履约凭证，标明有效凭证及依据。",
+    "WEIGHT_CONFLICT": "对照原始称重单复核账单与运单的两组重量及单位，确认哪条记录需更正。",
+    "WEIGHT_EVIDENCE_MISSING": "补齐有效的重量数值、计量单位和对应称重记录，再与运单核对。",
+    "UNMATCHED": "提供账单行对应的运单或运输执行记录。",
+    "AMBIGUOUS": "核对候选运单，人工确认与该账单行对应的车次。",
+    "CONFLICT": "复核账单与运输台账的主体、车次及服务段。",
+    "REVERSAL_INVALID": "补齐冲销所指向的原账单行并核对金额。",
+    "TRIP_NOT_EXECUTED": "核对车次执行状态及实际履约记录。",
+    "UNSUPPORTED_FORMULA": "核对合同公式，交由经办人复算超出引擎范围的费用。",
+}
 
-def safe_cell(value) -> str | None:
+
+def safe_cell(value) -> str | int | None:
     """文本单元格防公式注入；None 保持空（未知），不写 0。"""
     if value is None:
         return None
+    if type(value) is int:
+        return value
     text = str(value)
     if text.startswith(_INJECTION_PREFIXES):
         return "'" + text
@@ -52,7 +80,8 @@ def _export_summary(summary: dict, carrier_view: bool) -> dict:
 
 def build_workbook(run: dict, results: list[dict], groups: list[dict],
                    decisions: list[dict], assets: list[dict], rules: list[dict],
-                   run_history: list[dict], case: dict, *, draft: bool, carrier_view: bool) -> bytes:
+                   run_history: list[dict], case: dict, *, draft: bool, carrier_view: bool,
+                   source_rows: RunSourceRows) -> bytes:
     from openpyxl import Workbook
     wb = Workbook()
     wb.remove(wb.active)
@@ -98,38 +127,94 @@ def build_workbook(run: dict, results: list[dict], groups: list[dict],
                          summary.get("out_of_scope_line_count")])
     add_sheet(SHEET_NAMES[0], ["项目", "值", "项目2", "值2"], overview)
 
-    line_rows = []
+    by_result = {r["group_id"]: r for r in results}
+    by_rule = {f"{r['rule_id']}@{r['version']}": r for r in rules}
+    line_rows, group_rows, diff_rows, ev_rows = [], [], [], []
+    included_lines = set()
     for g in groups:
-        for line_id in json.loads(g["line_ids"]):
+        gid = g["group_id"]
+        r = by_result[gid]
+        issues = json.loads(r["issues"])
+        labels = ", ".join(issues)
+        trip = source_rows.trips.get(g["trip_id"]) or {}
+        trip_loc = location_text(trip.get("locator"), carrier_view)
+        rule = by_rule.get(r["rule_ref"], {})
+        rule_loc = location_text(source_rows.rule_locations.get(r["rule_ref"]), carrier_view)
+        unit = PRICE_UNITS.get(rule.get("formula"))
+        if rule.get("formula") == "WAIT_BLOCKS":
+            unit = f"{unit}（{rule['block_seconds']}秒）"
+        ids = json.loads(g["line_ids"])
+        included_lines.update(ids)
+        lines = {b["line_id"]: b for b in source_rows.bill_lines(ids, trip)}
+        bill_locs = []
+        for line_id in ids:
+            line = lines.get(line_id, {})
+            locator = location_text(line.get("locator"), carrier_view)
+            if locator:
+                bill_locs.append(locator)
+            bill_weight = line.get("weight") or {}
+            trip_weight = trip.get("weight") or {}
+            note = "多行共同计价，差额见核算组" if len(ids) > 1 else None
             line_rows.append([line_id, g["trip_id"], g["charge_code"], g["occurrence_id"],
-                              g["currency"], g["amount_basis"], None, None])
+                              g["currency"], g["amount_basis"], line.get("amount_minor"), note,
+                              gid, locator, trip_loc, r["rule_ref"], rule_loc, unit,
+                              bill_weight.get("value"), bill_weight.get("unit"),
+                              trip_weight.get("value"), trip_weight.get("unit"), line.get("weight_check"),
+                              r["delta_minor"] if len(ids) == 1 else None])
+        bill_ref = "\n".join(bill_locs)
+        if len(bill_ref) > 32_767:
+            bill_ref = f"全部 {len(ids)} 行定位见逐行台账，按 group_id 筛选。"
+        group_rows.append([gid, g["trip_id"], g["charge_code"], g["occurrence_id"],
+                           g["match_state"], g["pod_state"], r["billed_minor"], r["expected_minor"],
+                           r["delta_minor"], r["comparison_status"], r["evidence_status"],
+                           r["rule_ref"], r["result_digest"], unit, bill_ref, trip_loc, rule_loc])
+        if r["delta_minor"] not in (None, 0):
+            diff_rows.append([gid, r["billed_minor"], r["expected_minor"], r["delta_minor"],
+                              labels, r["rule_ref"], r["result_digest"], bill_ref, trip_loc,
+                              rule_loc, unit, g["currency"]])
+        if r["evidence_status"] != "COMPLETE" or r["comparison_status"] != "COMPARABLE":
+            actions = [_MATERIAL_ACTIONS[i] for i in issues if i in _MATERIAL_ACTIONS]
+            calculation = ("已按确认规则计算，应计与差额见本行" if r["comparison_status"] == "COMPARABLE"
+                           else "暂不可比，应计与差额待定")
+            ev_rows.append([gid, r["evidence_status"], labels, bill_ref, trip_loc,
+                            r["rule_ref"], rule_loc, unit, r["billed_minor"],
+                            r["expected_minor"], r["delta_minor"], _EVIDENCE_NOTES.get(r["evidence_status"]),
+                            calculation, " ".join(actions) or "依据本行异常代码核对原始材料。"])
+    if not carrier_view:
+        for line_id in sorted(source_rows.lines.keys() - included_lines):
+            line = source_rows.lines[line_id]
+            line_rows.append([line_id, line["trip_ref"], line["charge_code"], line["occurrence_id"],
+                              line["currency"], line["amount_basis"], line["amount_minor"], "核算范围外",
+                              None, location_text(line["locator"])])
+        for loc, error in source_rows.failures:
+            ev_rows.append([None, "原始行待补正", error, location_text(loc), *([None] * 7),
+                            "原始行解析失败", "此行未进入核算", "按错误提示更正源文件对应行，再导入核对。"])
     add_sheet(SHEET_NAMES[1], ["line_id", "trip_id", "charge_code", "occurrence_id",
-                               "currency", "amount_basis", "amount_minor", "说明"],
+                               "currency", "amount_basis", "amount_minor", "说明",
+                               "group_id", "账单定位", "运单定位", "rule_ref", "费率行定位", "计价单位",
+                               "账单重量", "账单重量单位", "运单重量", "运单重量单位", "重量核验", "单行差额(分)"],
               line_rows)
 
     add_sheet(SHEET_NAMES[2],
               ["group_id", "trip_id", "charge_code", "occurrence_id", "match_state",
                "pod_state", "billed_minor", "expected_minor", "delta_minor",
-               "comparison_status", "evidence_status", "rule_ref", "result_digest"],
-              [[g["group_id"], g["trip_id"], g["charge_code"], g["occurrence_id"],
-                g["match_state"], g["pod_state"], g["billed_minor"], None, None, None,
-                None, None, None] for g in groups])
-
-    diff_rows = []
-    for r in results:
-        if r["delta_minor"] is not None and r["delta_minor"] != 0:
-            diff_rows.append([r["group_id"], r["billed_minor"], r["expected_minor"],
-                              r["delta_minor"], ",".join(r["issues"]), r["rule_ref"],
-                              r["result_digest"]])
+               "comparison_status", "evidence_status", "rule_ref", "result_digest",
+               "计价单位", "账单定位", "运单定位", "费率行定位"], group_rows)
     add_sheet(SHEET_NAMES[3], ["group_id", "账单净额(分)", "应计(分)", "差额(分)",
-                               "异常", "规则", "result_digest"], diff_rows)
-
-    ev_rows = []
-    for r in results:
-        if r["evidence_status"] != "COMPLETE":
-            ev_rows.append([r["group_id"], r["evidence_status"], ",".join(r["issues"]),
-                            r["source_refs"] and ";".join(r["source_refs"])])
-    add_sheet(SHEET_NAMES[4], ["group_id", "证据状态", "异常", "来源定位"], ev_rows)
+                               "异常", "规则", "result_digest", "账单定位", "运单定位",
+                               "费率行定位", "计价单位", "币种"], diff_rows)
+    add_sheet(SHEET_NAMES[4], ["group_id", "证据状态", "异常", "来源定位", "运单定位",
+                               "规则", "费率行定位", "计价单位", "账单净额(分)", "应计(分)", "差额(分)",
+                               "证据状态说明", "核算情况", "需补材料或复核动作"], ev_rows)
+    from openpyxl.comments import Comment
+    from openpyxl.styles import Alignment
+    evidence_sheet = wb[SHEET_NAMES[4]]
+    evidence_sheet["B1"].comment = Comment("此列仅表示引擎对履约与费用凭证的检查结果。"
+                                           "合同费率是否适用、金额能否核算，请同时查看核算情况和补证动作。", "WorkBuddy")
+    for col, width in (("L", 41), ("M", 37), ("N", 83)):
+        evidence_sheet.column_dimensions[col].width = width
+        for cell in evidence_sheet[col]:
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
 
     pm_rows = []
     for g in groups:

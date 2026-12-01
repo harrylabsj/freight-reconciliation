@@ -24,6 +24,7 @@ from .mapping.service import MappingService
 from .matching.engine import MatchEngine
 from .money import canonical_hash
 from .reconcile.engine import ReconcileEngine
+from .reconcile.sources import PRICE_UNITS, RunSourceRows, location_text
 from .review.service import ReviewService
 from .rules.registry import RuleRegistry
 from .storage.db import Database
@@ -163,28 +164,10 @@ class ReconciliationService:
                                declared_total_minor: int | None = None,
                                expected_revision: int | None = None,
                                idempotency_key: str | None = None, **kw) -> dict:
-        case = self.get_case(case_id)
-        if expected_revision is not None and case["case_revision"] != expected_revision:
-            raise VersionConflict("case revision mismatch")
-        digest = canonical_hash({"case": case_id, "kind": kind})
-        if idempotency_key:
-            existing = self._idem_lookup("register_asset", idempotency_key, digest)
-            if existing:
-                return (self.ingest.get_asset(existing["asset_id"])
-                        if isinstance(existing, dict) and "asset_id" in existing
-                        else existing)
-        asset = self.ingest.register_asset(
+        return self.ingest.register_asset(
             self.workspace_id, case_id, kind, upload_path, self.actor_id,
-            declared_total_minor=declared_total_minor,
-            scope_note=kw.get("scope_note"))
-        with self.db.conn:
-            self.db.conn.execute(
-                "UPDATE cases SET case_revision=case_revision+1, updated_at=? WHERE id=?",
-                (_now(), case_id))
-            if idempotency_key:
-                self._idem_store("register_asset", idempotency_key, digest,
-                                 {"asset_id": asset["asset_id"]})
-        return asset
+            declared_total_minor=declared_total_minor, scope_note=kw.get("scope_note"),
+            idempotency_key=idempotency_key, expected_revision=expected_revision)
 
     def freight_inspect_asset(self, asset_id: str, cursor: str | None = None,
                               limit: int = 20, **_) -> dict:
@@ -397,6 +380,20 @@ class ReconciliationService:
             "SELECT COUNT(*) FROM evidence_links WHERE case_id=? AND kind='POD'",
             (case_id,)).fetchone()[0] > 0
         groups, out_of_scope = self.reconcile.build_groups(case, pod_index_provided)
+        source_rows = RunSourceRows(self.db.conn, case_id, [a["id"] for a in assets])
+        for group in groups:
+            trip = source_rows.trips.get(group["trip_id"])
+            if trip:
+                group["source_refs"] = [location_text(trip["locator"], carrier_view=True)]
+            ids = [b["line_id"] for b in group["bill_lines"]]
+            evidence = source_rows.bill_lines(ids, trip)
+            by_line = {b["line_id"]: b for b in evidence}
+            for line in group["bill_lines"]:
+                original = by_line.get(line["line_id"])
+                if original:
+                    line["source_ref"] = location_text(original["locator"], carrier_view=True)
+            group["weight_issues"] = sorted({b["weight_check"] for b in evidence
+                                            if b["weight_check"] in ("WEIGHT_CONFLICT", "WEIGHT_EVIDENCE_MISSING")})
         outcome = self.reconcile.reconcile_all(groups, rules, out_of_scope)
         summary, results = outcome["summary"], outcome["results"]
         totals_match = bill_totals_match(self.db.conn, case_id, assets, summary)
@@ -580,45 +577,39 @@ class ReconciliationService:
         return {"items": items[:lim], "next_cursor": self._cursor(offset + lim, qd)
                 if has_more else None}
 
-    def freight_get_evidence(self, run_id: str, group_id: str, **_) -> dict:
+    def freight_get_evidence(self, run_id: str | None = None, group_id: str | None = None,
+                             issue_id: str | int | None = None, **_) -> dict:
         """四栏复核证据（§12.1 F）：原账单定位 + 运输 + 规则/凭证 + 计算轨迹。脱敏投影。"""
+        if issue_id is not None:
+            issue = self.db.conn.execute(
+                "SELECT i.run_id, i.group_id FROM issues i JOIN runs r ON r.run_id=i.run_id"
+                " WHERE i.id=? AND r.workspace_id=?", (issue_id, self.workspace_id)).fetchone()
+            if issue is None or (run_id and run_id != issue["run_id"]) or (group_id and group_id != issue["group_id"]):
+                raise NotFound("issue not found in the selected run or group")
+            run_id, group_id = issue["run_id"], issue["group_id"]
         g = self.db.conn.execute(
-            "SELECT * FROM charge_groups WHERE run_id=? AND group_id=?",
-            (run_id, group_id)).fetchone()
+            "SELECT * FROM charge_groups WHERE run_id=? AND group_id=? AND workspace_id=?",
+            (run_id, group_id, self.workspace_id)).fetchone()
         if g is None:
             raise NotFound("group not found in run")
-        case_id = _case_of_run(self.db, run_id)
+        run = dict(self.db.conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone())
         result = self.db.conn.execute(
             "SELECT * FROM results WHERE run_id=? AND group_id=?",
             (run_id, group_id)).fetchone()
-        lines = []
-        for line_id in json.loads(g["line_ids"]):
-            line = self.db.conn.execute(
-                "SELECT * FROM bill_lines WHERE case_id=? AND line_id=?",
-                (case_id, line_id)).fetchone()
-            if line is not None:
-                src = self.db.conn.execute(
-                    "SELECT sheet, row_number, parse_status FROM source_rows"
-                    " WHERE asset_id=? AND row_number=? LIMIT 1",
-                    (line["asset_id"], line["row_number"])).fetchone()
-                lines.append({
-                    "line_id": line_id,
-                    "amount_minor": line["amount_minor"],
-                    "reversal_of": line["reversal_of"],
-                    "locator": {"asset_id": line["asset_id"],
-                                "row": line["row_number"],
-                                "sheet": src["sheet"] if src else None},
-                })
-        trip = None
-        if g["trip_id"]:
-            t = self.db.conn.execute(
-                "SELECT * FROM trips WHERE case_id=? AND trip_id=?",
-                (case_id, g["trip_id"])).fetchone()
-            if t is not None:
-                trip = {"trip_id": t["trip_id"], "route_id": t["route_id"],
-                        "vehicle_class": t["vehicle_class"],
-                        "departed_at": t["departed_at"],
-                        "execution_status": t["execution_status"]}
+        assets, rules = self.exports.run_sources(run)
+        applied = result["rule_ref"] if result else None
+        sources = RunSourceRows(self.db.conn, run["case_id"], [a["id"] for a in assets],
+                                group=g, rule_ref=applied)
+        trip = sources.trips.get(g["trip_id"])
+        lines = sources.bill_lines(json.loads(g["line_ids"]), trip)
+        rule_evidence = []
+        for r in rules:
+            if f"{r['rule_id']}@{r['version']}" == applied:
+                entry = {field: r[field] for field in ("rule_id", "version", "formula", "currency",
+                         "amount_basis", "rate_minor", "block_seconds", "free_seconds", "cap_minor")}
+                entry.update(locator=sources.rule_locations.get(applied),
+                             pricing_unit=PRICE_UNITS.get(r["formula"]))
+                rule_evidence.append(entry)
         decision = self.db.conn.execute(
             "SELECT decision_id, decision, status, reason FROM review_decisions"
             " WHERE run_id=? AND group_id=? ORDER BY confirmed_at DESC LIMIT 1",
@@ -629,9 +620,10 @@ class ReconciliationService:
                       "occurrence_id": g["occurrence_id"], "pod_state": g["pod_state"],
                       "match_state": g["match_state"], "event": json.loads(g["event"])},
             "result": dict(result) if result else None,
+            "calculation_steps": json.loads(result["trace"]) if result else [],
             "bill_lines": lines,
             "trip": trip,
-            "rules": json.loads(g["rules"]),
+            "rules": rule_evidence,
             "decision": dict(decision) if decision else None,
         }
 
@@ -815,6 +807,8 @@ class ReconciliationService:
     @staticmethod
     def _issue_message(code: str, g: dict) -> str:
         messages = {
+            "WEIGHT_CONFLICT": "账单与运输台账重量折算后不一致，请补对重量依据",
+            "WEIGHT_EVIDENCE_MISSING": "账单提供了重量，需补充可核验的重量和单位",
             "AMOUNT_HIGH": "按当前已确认合同规则计算，账单金额高出，待承运商核对",
             "AMOUNT_LOW": "账单金额低于已确认规则应计，存在反向差异",
             "DUPLICATE_SUSPECT": "同一计费对象疑似多收一次；不删行，组差额只计一次",

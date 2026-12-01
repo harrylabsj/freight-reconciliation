@@ -15,6 +15,7 @@ from pathlib import Path
 from ..errors import InvalidInput, NotFound, VersionConflict
 from ..ingest.service import assets_amount_complete, bill_totals_match, input_digest
 from ..money import canonical_hash
+from ..reconcile.sources import RunSourceRows
 from ..rules.registry import RuleRegistry
 from .xlsx import build_markdown, build_workbook
 
@@ -91,7 +92,7 @@ class ExportService:
         if not self._bill_amount_complete(case["id"], run, assets):
             raise InvalidInput("bill totals are incomplete; choose DRAFT for review")
 
-    def _run_sources(self, run: dict) -> tuple[list[dict], list[dict]]:
+    def run_sources(self, run: dict) -> tuple[list[dict], list[dict]]:
         source_ids = set(json.loads(run["source_ids"]))
         assets = [dict(r) for r in self.db.conn.execute(
             "SELECT * FROM assets WHERE case_id=? ORDER BY id", (run["case_id"],),
@@ -123,7 +124,7 @@ class ExportService:
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         with self.db.write():
             case, run = self._case_and_run(workspace_id, case_id, run_id)
-            self._run_sources(run)
+            self.run_sources(run)
             if mode is None:
                 mode = "REQUEST_FREEZE" if (case["status"] == "FROZEN"
                                              and case["frozen_run_id"] == run_id) else "DRAFT"
@@ -185,7 +186,8 @@ class ExportService:
             draft = payload["mode"] == "DRAFT"
             if not draft:
                 self._require_frozen(case, run)
-            assets, rules = self._run_sources(run)
+            assets, rules = self.run_sources(run)
+            source_rows = RunSourceRows(self.db.conn, case["id"], [a["id"] for a in assets])
             groups = [dict(r) for r in self.db.conn.execute(
                 "SELECT * FROM charge_groups WHERE run_id=? ORDER BY group_id", (run_id,),
             )]
@@ -206,7 +208,7 @@ class ExportService:
             summary = json.loads(run["summary"])
             data = build_workbook(run, results, groups, decisions,
                                   [self._asset(a) for a in assets], rules, run_history, case,
-                                  draft=draft, carrier_view=carrier_view)
+                                  draft=draft, carrier_view=carrier_view, source_rows=source_rows)
             md = build_markdown(run, summary, case, payload["unresolved_group_count"],
                                 draft=draft, carrier_view=carrier_view)
             artifacts = []

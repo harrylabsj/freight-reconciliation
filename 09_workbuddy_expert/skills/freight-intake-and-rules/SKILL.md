@@ -1,6 +1,6 @@
 ---
 name: freight-intake-and-rules
-version: 0.2.0
+version: 0.2.1
 author: Haina
 description: Register sources, confirm mappings and prepare rate rules against the local Core.
 ---
@@ -11,16 +11,8 @@ description: Register sources, confirm mappings and prepare rate rules against t
 
 ## 流程
 
-1. **登记来源**：`freight_register_asset(case_id, upload_path, kind)`，kind ∈
-   bill / trips / rates / waiting / receipts / pod / history_trips。
-   返回 asset_id、detail_rows、parse_error_rows、amount_complete、source_total_mismatch。
-   - 重复登记同一文件会返回原 asset（reimported=true），这是幂等，不是错误。
-   - 结构未确认时报 INVALID_INPUT：先走第 2 步。
-2. **映射确认**：`freight_inspect_asset(asset_id?)` 看列名与脱敏样例 →
-   `freight_prepare_mapping(case_id, kind, header=[实际列名])` → 返回 confirmation_id 与
-   confirm_route。向用户展示"原列→目标字段、单位、税口径"要点，请用户到管理页
-   `/admin/confirmations` 点确认。确认前不得进入导入。
-   - 关键列改名/类型/单位变化会产生新结构签名，必须重新确认；增加列可告知后复用。
+1. 用已选文件的实际列名调用 `freight_prepare_mapping(case_id, kind, header)`。给用户展示映射、单位和税口径，到本地管理页确认。相同结构已有确认时可直接登记。
+2. `freight_register_asset(case_id, upload_handle, kind, idempotency_key)` 登记授权文件。每个文件使用独立重试键。运输台账用 TRIPS，账单用 BILL，费率用 RATES，签收用 POD，等待事件用 ACCESSORIAL，路桥票据用 RECEIPTS。返回 asset_id 后可用 `freight_inspect_asset` 复核样例与解析结果。
 3. **控制总数**：账单文件让用户提供声明合计（分），经 `declared_total_minor` 传入；
    source_total_mismatch=true 时提示案件完整性阻断，不进入运行。
 4. **费率规则**：费率文件登记后，`freight_prepare_rate_rules(case_id)` 打包候选

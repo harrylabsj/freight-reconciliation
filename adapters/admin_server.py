@@ -38,6 +38,7 @@ if (REPO_ROOT / "src" / "freight_core").is_dir():
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from freight_core.i18n import resolve_lang, t  # noqa: E402
+from freight_core.reconcile.sources import location_text  # noqa: E402
 from freight_core.service import ReconciliationService  # noqa: E402
 from freight_core.errors import FreightError, NotFound  # noqa: E402
 
@@ -364,7 +365,7 @@ class Handler(BaseHTTPRequestHandler):
         lines = "".join(
             f'<tr><td>{e(l["line_id"])}</td><td>{e(l["amount_minor"])}</td>'
             f'<td>{e(l["reversal_of"] or "")}</td>'
-            f'<td>{te("review.locator_cell", lang, asset=l["locator"]["asset_id"], row=l["locator"]["row"])}</td></tr>'
+            f'<td>{e(location_text(l["locator"]))}</td><td>{e(l["weight_check"] or "—")}</td></tr>'
             for l in ev["bill_lines"])
         trip = ev["trip"] or {}
         decision = ev.get("decision") or {}
@@ -384,16 +385,18 @@ class Handler(BaseHTTPRequestHandler):
                     if result.get("expected_minor") is not None else e(unknown))
         delta = (e(result.get("delta_minor"))
                  if result.get("delta_minor") is not None else e(not_comparable))
-        trace = "<br>".join(e(line) for line in (result.get("trace") or []))
+        trace = "<br>".join(e(line) for line in ev["calculation_steps"])
+        rule = next(iter(ev["rules"]), {})
         self._html(f'<h1>{te("review.title", lang, group_id=group_id)}</h1>\n'
                    "<table style=width:100%><tr>\n"
                    f'<td style=vertical-align:top width=33%><h2>{te("review.h2_bill", lang)}</h2>'
                    "<table><tr>"
-                   + _heads(("th.line", "th.amount_minor", "th.reversal_of", "th.locator"), lang)
+                   + _heads(("th.line", "th.amount_minor", "th.reversal_of", "th.locator", "th.weight_check"), lang)
                    + f'</tr>{lines}</table></td>\n'
                    f'<td style=vertical-align:top width=33%><h2>{te("review.h2_trip", lang)}</h2>\n'
                    f'<p>{e(trip.get("trip_id") or t("review.no_trip", lang))} '
-                   f'{e(trip.get("route_id", ""))} {e(trip.get("vehicle_class", ""))}<br>\n'
+                   f'{e(trip.get("route_id", ""))} {e(trip.get("vehicle_class", ""))}<br>'
+                   f'{e(location_text(trip.get("locator")) or "—")}<br>\n'
                    f'{te("review.departed", lang)}{e(trip.get("departed_at") or "—")}　'
                    f'{te("review.status_label", lang)}{e(trip.get("execution_status") or "—")}</p>\n'
                    f'<p>{te("review.evidence_state", lang)}{e(ev["group"]["pod_state"])}；'
@@ -402,6 +405,7 @@ class Handler(BaseHTTPRequestHandler):
                    f'<td style=vertical-align:top width=33%><h2>{te("review.h2_rules", lang)}</h2>\n'
                    f'<p>{te("review.rule", lang)}'
                    f'{e(result.get("rule_ref") or t("review.rule_not_applied", lang))}<br>'
+                   f'{e(location_text(rule.get("locator")) or "—")} {e(rule.get("pricing_unit") or "")}<br>'
                    f'{te("review.trace", lang)}{trace}</p>\n'
                    f'<p>{t("review.amounts", lang, billed=e(result.get("billed_minor")), expected=expected, delta=delta)}</p></td></tr></table>\n'
                    f'<h2>{te("review.h2_decision", lang)}</h2>\n'

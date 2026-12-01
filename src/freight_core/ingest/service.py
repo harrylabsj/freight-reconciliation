@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ..domain import (ASSET_KINDS, MAX_BILL_LINES_PER_CASE, MAX_FILES_PER_CASE,
                       OBJECT_CONFIRMED)
-from ..errors import InvalidInput, LimitExceeded, NotFound
+from ..errors import IdempotencyConflict, InvalidInput, LimitExceeded, NotFound, VersionConflict
 from ..money import canonical_hash
 from ..storage.files import FileStore
 from . import records
@@ -95,7 +95,8 @@ class IngestService:
                        upload_path: str, actor_id: str, *,
                        declared_total_minor: int | None = None,
                        scope_note: str | None = None,
-                       amount_unit: str = "minor") -> dict:
+                       amount_unit: str = "minor", expected_revision: int | None = None,
+                       idempotency_key: str | None = None) -> dict:
         """登记一个来源文件并完成解析入库。返回 SourceAsset 投影（含 inspect 摘要）。"""
         if kind not in ASSET_KINDS:
             raise InvalidInput(f"unknown asset kind: {kind}")
@@ -117,8 +118,26 @@ class IngestService:
                 "SELECT * FROM assets WHERE case_id=? AND kind=? AND sha256=?",
                 (case_id, kind, parsed.sha256),
             ).fetchone()
+            if idempotency_key:
+                prior = self.db.conn.execute(
+                    "SELECT response_ref FROM idempotency_keys WHERE workspace_id=?"
+                    " AND operation='register_asset' AND idempotency_key=?",
+                    (workspace_id, idempotency_key),
+                ).fetchone()
+                if prior and (existing is None or json.loads(prior["response_ref"]).get("asset_id") != existing["id"]):
+                    raise IdempotencyConflict("this import key already identifies a different source")
+                if not prior:
+                    self.db.conn.execute(
+                        "INSERT INTO idempotency_keys VALUES (?, 'register_asset', ?, ?, ?, ?)",
+                        (workspace_id, idempotency_key, canonical_hash({"case": case_id, "kind": kind}),
+                         json.dumps({"asset_id": existing["id"] if existing else asset_id}), now),
+                    )
             if existing is not None:
+                if declared_total_minor is not None and declared_total_minor != existing["declared_total_minor"]:
+                    raise IdempotencyConflict("the same source was registered with a different declared total")
                 return self._asset_projection(dict(existing), reimported=True)
+            if expected_revision is not None and self._case(case_id)["case_revision"] != expected_revision:
+                raise VersionConflict("case revision mismatch")
             n_files = self.db.conn.execute(
                 "SELECT COUNT(*) FROM assets WHERE case_id=?", (case_id,)).fetchone()[0]
             if n_files >= MAX_FILES_PER_CASE:
@@ -189,6 +208,8 @@ class IngestService:
                         detail={"asset_id": asset_id, "kind": kind,
                                 "detail_rows": detail_rows,
                                 "parse_error_rows": parse_error_rows})
+            self.db.conn.execute("UPDATE cases SET case_revision=case_revision+1, updated_at=? WHERE id=?",
+                                 (now, case_id))
         projection = self.get_asset(asset_id)
         projection["parse_errors"] = parse_errors[:100]
         projection["structure_reused"] = structure["reusable_confirmed"]
