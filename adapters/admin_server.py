@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import sys
 import uuid
@@ -37,8 +38,9 @@ if (REPO_ROOT / "src" / "freight_core").is_dir():
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from freight_core.i18n import resolve_lang, t  # noqa: E402
+from freight_core.reconcile.sources import location_text  # noqa: E402
 from freight_core.service import ReconciliationService  # noqa: E402
-from freight_core.errors import FreightError  # noqa: E402
+from freight_core.errors import FreightError, NotFound  # noqa: E402
 
 DEFAULT_ROOT = os.environ.get(
     "FREIGHT_RECON_ROOT",
@@ -96,6 +98,12 @@ def _rows_to_dicts(rows) -> list[dict]:
 
 
 class Handler(BaseHTTPRequestHandler):
+    def finish(self) -> None:
+        try:
+            super().finish()
+        finally:
+            STATE.service.db.close()
+
     def log_message(self, fmt, *args):  # 安静日志；不落整表/隐私（§20.2）
         sys.stderr.write("admin: " + fmt % args + "\n")
 
@@ -181,6 +189,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._page_confirmations()
             if len(m) == 3 and m[1] == "cases":
                 return self._page_case(m[2])
+            if len(m) == 4 and m[1] == "download":
+                return self._download_export(m[2], m[3])
             if len(m) == 4 and m[3] == "issues":
                 return self._page_issues(m[2])
             if len(m) == 4 and m[3] == "versions":
@@ -192,6 +202,30 @@ class Handler(BaseHTTPRequestHandler):
             lang = self._lang()
             return self._html(f'<h1 class=warn>{te("error.heading", lang)}</h1>'
                               f'<p class=warn>{e(exc.message)}</p>', 400)
+
+    def _download_export(self, export_id: str, name: str) -> None:
+        if not re.fullmatch(r"EXP-[0-9a-f]{12}", export_id):
+            return self._html("<h1>404</h1>", 404)
+        types = {
+            f"{export_id}.xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            f"{export_id}.md": "text/markdown; charset=utf-8",
+        }
+        if name not in types:
+            return self._html("<h1>404</h1>", 404)
+        svc = STATE.service
+        try:
+            data = svc.exports.read_artifact(svc.workspace_id, export_id, name)
+        except NotFound:
+            return self._html("<h1>404</h1>", 404)
+
+        self.send_response(200)
+        self.send_header("Content-Type", types[name])
+        self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
 
     def _login_page(self, error: str = "") -> None:
         lang = self._lang()
@@ -331,7 +365,7 @@ class Handler(BaseHTTPRequestHandler):
         lines = "".join(
             f'<tr><td>{e(l["line_id"])}</td><td>{e(l["amount_minor"])}</td>'
             f'<td>{e(l["reversal_of"] or "")}</td>'
-            f'<td>{te("review.locator_cell", lang, asset=l["locator"]["asset_id"], row=l["locator"]["row"])}</td></tr>'
+            f'<td>{e(location_text(l["locator"]))}</td><td>{e(l["weight_check"] or "—")}</td></tr>'
             for l in ev["bill_lines"])
         trip = ev["trip"] or {}
         decision = ev.get("decision") or {}
@@ -351,16 +385,18 @@ class Handler(BaseHTTPRequestHandler):
                     if result.get("expected_minor") is not None else e(unknown))
         delta = (e(result.get("delta_minor"))
                  if result.get("delta_minor") is not None else e(not_comparable))
-        trace = "<br>".join(e(line) for line in (result.get("trace") or []))
+        trace = "<br>".join(e(line) for line in ev["calculation_steps"])
+        rule = next(iter(ev["rules"]), {})
         self._html(f'<h1>{te("review.title", lang, group_id=group_id)}</h1>\n'
                    "<table style=width:100%><tr>\n"
                    f'<td style=vertical-align:top width=33%><h2>{te("review.h2_bill", lang)}</h2>'
                    "<table><tr>"
-                   + _heads(("th.line", "th.amount_minor", "th.reversal_of", "th.locator"), lang)
+                   + _heads(("th.line", "th.amount_minor", "th.reversal_of", "th.locator", "th.weight_check"), lang)
                    + f'</tr>{lines}</table></td>\n'
                    f'<td style=vertical-align:top width=33%><h2>{te("review.h2_trip", lang)}</h2>\n'
                    f'<p>{e(trip.get("trip_id") or t("review.no_trip", lang))} '
-                   f'{e(trip.get("route_id", ""))} {e(trip.get("vehicle_class", ""))}<br>\n'
+                   f'{e(trip.get("route_id", ""))} {e(trip.get("vehicle_class", ""))}<br>'
+                   f'{e(location_text(trip.get("locator")) or "—")}<br>\n'
                    f'{te("review.departed", lang)}{e(trip.get("departed_at") or "—")}　'
                    f'{te("review.status_label", lang)}{e(trip.get("execution_status") or "—")}</p>\n'
                    f'<p>{te("review.evidence_state", lang)}{e(ev["group"]["pod_state"])}；'
@@ -369,6 +405,7 @@ class Handler(BaseHTTPRequestHandler):
                    f'<td style=vertical-align:top width=33%><h2>{te("review.h2_rules", lang)}</h2>\n'
                    f'<p>{te("review.rule", lang)}'
                    f'{e(result.get("rule_ref") or t("review.rule_not_applied", lang))}<br>'
+                   f'{e(location_text(rule.get("locator")) or "—")} {e(rule.get("pricing_unit") or "")}<br>'
                    f'{te("review.trace", lang)}{trace}</p>\n'
                    f'<p>{t("review.amounts", lang, billed=e(result.get("billed_minor")), expected=expected, delta=delta)}</p></td></tr></table>\n'
                    f'<h2>{te("review.h2_decision", lang)}</h2>\n'
@@ -464,7 +501,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._redirect("/admin/confirmations")
             if len(m) == 5 and m[1] == "admin" and m[2] == "cases" and m[4] == "freeze":
                 qs = parse_qs(urlparse(self.path).query)
-                STATE.service.admin_confirm_freeze(m[3], qs["run"][0])
+                freeze = STATE.service.admin_confirm_freeze(m[3], qs["run"][0])
+                if not freeze["frozen"]:
+                    return self._html(f'<h1 class=warn>{te("error.heading", lang)}</h1>'
+                                      f'<p class=warn>{te("integrity.incomplete_freeze", lang)}</p>', 400)
                 return self._redirect(f"/cases/{m[3]}/versions")
             if len(m) == 5 and m[1] == "admin" and m[2] == "cases" and m[4] == "prepare-export":
                 qs = parse_qs(urlparse(self.path).query)

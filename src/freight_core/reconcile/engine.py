@@ -170,6 +170,12 @@ class ReconcileEngine:
             # 未提供履约凭证索引：不能声称证据完整；进入覆盖缺口而非伪装通过
             r["evidence_status"] = EVIDENCE_MISSING
             issues.append("MISSING_POD")
+        weight_issues = g.get("weight_issues", ())
+        issues.extend(weight_issues)
+        if "WEIGHT_CONFLICT" in weight_issues:
+            r["evidence_status"] = EVIDENCE_CONFLICT
+        elif "WEIGHT_EVIDENCE_MISSING" in weight_issues and r["evidence_status"] == EVIDENCE_COMPLETE:
+            r["evidence_status"] = EVIDENCE_MISSING
         if g["currency"] != "CNY":
             return finish("CURRENCY_UNSUPPORTED")
         if g.get("match_state") not in ("EXACT", "CONFIRMED") or not g.get("trip_id"):
@@ -223,9 +229,7 @@ class ReconcileEngine:
         refs.update(event.get("source_refs", []))
         expected, step_trace, issue = compute_expected(rule, g["charge_code"], event)
         if issue is not None:
-            if issue == "WAIT_EVIDENCE_INVALID":
-                r["evidence_status"] = EVIDENCE_MISSING
-            elif issue == "MISSING_RECEIPT":
+            if issue in ("WAIT_EVIDENCE_INVALID", "MISSING_RECEIPT") and r["evidence_status"] != EVIDENCE_CONFLICT:
                 r["evidence_status"] = EVIDENCE_MISSING
             return finish(issue)
         trace.append(step_trace)

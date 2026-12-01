@@ -236,6 +236,52 @@ def test_admin_pages_escape_asset_file_name(admin_env, tmp_path):
     assert "&lt;img src=x onerror=" in body
 
 
+def test_admin_downloads_only_the_published_export_artifacts(admin_env):
+    svc = ReconciliationService(str(admin_env["root"]))
+    try:
+        case = svc.freight_create_case("历史草稿", "C-DOWNLOAD", "2026-09-01T00:00:00+08:00",
+                                       "2026-10-01T00:00:00+08:00")
+        case_id = case["id"]
+        job_id = svc.freight_start_run(case_id)["job_id"]
+        state = svc.freight_get_job(job_id)
+        deadline = time.monotonic() + 5
+        while state["status"] in ("QUEUED", "RUNNING") and time.monotonic() < deadline:
+            time.sleep(0.01)
+            state = svc.freight_get_job(job_id)
+        assert state["status"] == "PARTIAL"
+        run_id = state["result"]["run_id"]
+        draft = svc.freight_prepare_export(case_id, run_id, "INTERNAL_REVIEW", mode="DRAFT")
+        export_id = draft["export_id"]
+        client = AdminClient(admin_env["base"])
+        client.login()
+        with pytest.raises(urllib.error.HTTPError) as err:
+            client.get(f"/download/{export_id}/{export_id}.md")
+        assert err.value.code == 404
+
+        confirmation_path = f"/admin/confirmations/{draft['confirmation_id']}/confirm"
+        assert client.post(confirmation_path, {"csrf": client.csrf()}).status == 200
+        record = svc.db.conn.execute("SELECT artifacts FROM exports WHERE export_id=?", (export_id,)).fetchone()
+        artifacts = json.loads(record["artifacts"])
+        for artifact in artifacts:
+            href = f"/download/{export_id}/{artifact['name']}"
+            assert href in client.text(f"/cases/{case_id}/versions")
+            with AdminClient(admin_env["base"]).get(href) as anonymous:
+                assert anonymous.headers.get("Content-Disposition") is None
+                assert "Admin sign-in" in anonymous.read().decode()
+            with client.get(href) as download:
+                assert download.headers["Content-Disposition"] == f'attachment; filename="{artifact["name"]}"'
+                assert download.headers["Cache-Control"] == "no-store"
+                assert download.read() == svc.files.resolve(artifact["path"]).read_bytes()
+
+        text_artifact = next(a for a in artifacts if a["kind"] == "markdown")
+        svc.files.resolve(text_artifact["path"]).write_bytes(b"changed")
+        with pytest.raises(urllib.error.HTTPError) as err:
+            client.get(f"/download/{export_id}/{text_artifact['name']}")
+        assert err.value.code == 404
+    finally:
+        svc.close()
+
+
 # ================================================================ 性能基线
 def test_performance_baseline_10k(tmp_path):
     """§21.1 性能验收：1万账单行+1万运输，不调模型、已配模板，60 秒内完成主要匹配与核算。

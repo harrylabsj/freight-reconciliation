@@ -68,7 +68,35 @@ def _load_tool_schemas() -> dict:
         if path.exists():
             raw = json.loads(path.read_text(encoding="utf-8"))
             tools = raw if isinstance(raw, list) else raw.get("tools", [])
-            return {t["name"]: t for t in tools if isinstance(t, dict) and "name" in t}
+            indexed = {t["name"]: t for t in tools if isinstance(t, dict) and "name" in t}
+            if env_dir and path == Path(env_dir) / "mcp-tools.draft.json":
+                return indexed
+            # The archived contract describes proposed operations. Advertise the
+            # local workflow: confirm file headers first, then import and approve its rules.
+            text_field = {"type": "string", "minLength": 1}
+            kinds = {"enum": ["TRIPS", "BILL", "RATES", "POD", "ACCESSORIAL", "RECEIPTS", "HISTORY"]}
+            case = indexed["freight_create_case"]["inputSchema"]
+            case["properties"].update(title=text_field, carrier_id=text_field)
+            case["required"] = ["period_from", "period_to"]
+            case["allOf"] = [
+                {"anyOf": [{"required": ["title"]}, {"required": ["scope_note"]}]},
+                {"anyOf": [{"required": ["carrier_id"]}, {"required": ["carrier_ref"]}]},
+            ]
+            registration = indexed["freight_register_asset"]["inputSchema"]
+            registration["properties"].update(kind=kinds, declared_total_minor={"type": "integer"})
+            mapping = indexed["freight_prepare_mapping"]["inputSchema"]
+            mapping["properties"].update(kind=kinds, header={"type": "array", "items": text_field,
+                                                             "minItems": 1})
+            mapping["required"] = ["case_id", "kind", "header"]
+            rates = indexed["freight_prepare_rate_rules"]["inputSchema"]
+            rates["properties"].pop("rules", None)
+            rates["required"] = ["case_id"]
+            evidence = indexed["freight_get_evidence"]["inputSchema"]
+            evidence["properties"].update(run_id=text_field, group_id=text_field)
+            evidence["properties"]["issue_id"] = {"type": ["string", "integer"]}
+            evidence["required"] = []
+            evidence["anyOf"] = [{"required": ["run_id", "group_id"]}, {"required": ["issue_id"]}]
+            return indexed
     return {}
 
 
@@ -173,6 +201,13 @@ class McpServer:
         - fields 按契约的 [{source_column,target_field}] 转成映射 dict。
         """
         args = dict(args)
+        if name == "freight_create_case":
+            if "carrier_id" not in args and "carrier_ref" in args:
+                args["carrier_id"] = args["carrier_ref"]
+            if "title" not in args and "scope_note" in args:
+                args["title"] = args["scope_note"]
+        if name == "freight_list_issues" and "issue_code" in args and "code" not in args:
+            args["code"] = args.pop("issue_code")
         kind_map = {"trips": "trips", "bill": "bill", "rates": "rates", "pod": "pod",
                     "accessorial": "waiting", "waiting": "waiting",
                     "history": "history_trips",

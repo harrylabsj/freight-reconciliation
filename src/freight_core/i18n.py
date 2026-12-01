@@ -214,6 +214,7 @@ MESSAGES: dict[str, dict[str, str]] = {
     # ---------------------------------------------------------------- 证据复核
     "review.title": {"en": "Evidence review — {group_id}", "zh": "证据复核 — {group_id}"},
     "review.h2_bill": {"en": "Billed lines", "zh": "原账单"},
+    "th.weight_check": {"en": "Weight comparison", "zh": "重量核验"},
     "review.h2_trip": {"en": "Trip / evidence", "zh": "运输/凭证"},
     "review.h2_rules": {"en": "Rule and formula", "zh": "规则与公式"},
     "review.locator_cell": {"en": "{asset}, row {row}", "zh": "{asset} 第{row}行"},
