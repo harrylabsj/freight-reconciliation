@@ -137,7 +137,7 @@ def test_mcp_trusted_field_rejection_stdio(tmp_path):
                                      "method": "tools/list"}) + "\n")
         proc.stdin.flush()
         tools = json.loads(proc.stdout.readline())["result"]["tools"]
-        assert len(tools) == 14
+        assert len(tools) == 21
         proc.stdin.write(json.dumps({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
             "params": {"name": "freight_create_case", "arguments": {

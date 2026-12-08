@@ -2,7 +2,7 @@
   "$comment": "本地 stdio 连接器声明草稿（§18.2）。一个连接器只配置一个 MCP Server。字段名与必填项以 WorkBuddy 平台当前官方文档为准，提交前实机验证；不得凭本文件宣称可上架。",
   "name": "freight-reconciliation",
   "display_name": "海纳·运费对账",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "transport": {
     "type": "stdio",
     "command": "python3",
@@ -16,8 +16,8 @@
     },
     "response_note": "长任务（导入/重算）立即返回 job_id，客户端以 freight_get_job 轮询；单次请求建议 30 秒内返回"
   },
-  "tools_count": 14,
-  "tools_source": "02_contracts/mcp-tools.draft.json",
+  "tools_count": 21,
+  "tools_source": "adapters/mcp_server.py（基础输入契约来自 02_contracts/mcp-tools.draft.json）",
   "security": {
     "trusted_fields_rejected": ["workspace_id", "actor_id", "confirmed", "approval_token", "confirmation_ref", "nonce"],
     "confirmation": "模型不可触达最终确认；确认路由在本地管理页 /admin/confirmations",

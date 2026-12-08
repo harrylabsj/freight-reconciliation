@@ -47,7 +47,7 @@ def test_missing_key_does_not_break_rendering():
 
 
 def test_tool_descriptions_english_default_chinese_alternate():
-    assert len(TOOL_NAMES) == 14
+    assert len(TOOL_NAMES) == 21
     for name in TOOL_NAMES:
         en, zh = tool_description(name), tool_description(name, "zh")
         assert en.isascii(), f"{name} 英文默认含非 ASCII"

@@ -1,35 +1,17 @@
 ---
 name: freight-reconcile-and-explain
-version: 0.2.0
+version: 0.5.0
 author: Haina
-description: Start deterministic runs, poll jobs and explain evidence-backed differences.
+description: Run confirmed pricing, summarize coverage, and explain differences with source evidence.
 ---
-# 运行与差异解释
+# 运行、账期概览与差异解释
 
-## 前置
-映射、费率已确认（管理页状态为 CONFIRMED）；必要的人工关联已确认。未确认就运行 → 规则层返回 RULE_UNCONFIRMED / RATE_NOT_FOUND，如实转述。
+合同核算以已确认的映射、金额单位、币种及税口径为基础，费率须覆盖对应计价时点，必要的履约凭证和人工关联亦须可核验。条件不足时，保留可完成的预检或运行范围，列明待确认、待补证与不可比费用。
 
-## 流程
+1. **定位案件**。用 `freight_find_cases` 按承运商或案件标题检索，可附账期（`YYYY-MM`）和经营主体。多条符合时展示候选让用户选择。继续案件时查看 `latest_run`、`latest_job` 和 `todo`，沿用已有运行及补证记录。只有补资料或口径变化需要更新结果时才重跑。
+2. **启动并等待计算**。`freight_start_run(case_id)` 返回 `job_id`，用 `freight_get_job(job_id)` 查询状态。`QUEUED` 或 `RUNNING` 时沿用现有任务；`PARTIAL` 时说明已覆盖范围和仍待处理项；`FAILED` 时给出工具错误和恢复动作。
+3. **先展示本期概览**。`freight_get_overview(run_id, priority, limit, offset)` 按金额（`amount`）或缺证（`evidence`）读取，默认展示优先三项及待处理原因、原始行、下一步。保留完整明细供用户逐页查看。说明本期已核对的数量、可比与待补证金额、覆盖率分母、未解决项和运行版本。必要时用 `freight_get_summary(run_id)` 核对净额守恒、正向及反向差额。`amount_complete=false` 时，须说明目前只能出草稿。面向用户以元展示金额，来源仍可追到按分数据。
+4. **逐笔复核**。用 `freight_list_issues(run_id, code, cursor, limit)` 分页，游标失效时从头重查。用 `freight_get_evidence(run_id, group_id)` 展示原账单定位、运输与凭证、费率条款与公式、当前决定。注明计价单位及运行版本。组内多行列出各行收费和冲销，差额只计一次。缺费率或凭证时注明所缺内容及对应原行，金额不可得时写「不可得」。未在当前账单提供范围计费（`NOT_BILLED_IN_PROVIDED_SCOPE`）单列为提醒。
+5. **待人工关联**。用 `freight_list_match_candidates(case_id)` 读取未解决关联，展示候选和依据。用户选定后用 `freight_prepare_match(case_id, bill_line_id, trip_id)` 生成确认候选，等待其在管理页确认。候选分数只用于排序。
 
-1. **启动运行**：`freight_start_run(case_id)` → 立即返回 job_id（导入与重算都是长任务，
-   30 秒响应约束下不允许同步等待，§18.2）。
-2. **轮询**：`freight_get_job(job_id)`，QUEUED/RUNNING 期间不要反复启动新 run；
-   终态 SUCCEEDED / PARTIAL / FAILED。PARTIAL 表示有限范围完成但仍有失败项，如实呈现。
-   FAILED 时把 error.code/message/recovery_action 转述给用户。
-3. **汇总**：`freight_get_summary(run_id)` 展示：
-   - 账单净额 = 可比 + 不可比 + 明确排除（守恒）；
-   - 正向/反向/净差额；金额覆盖（分母=全部账单行绝对值）；
-   - amount_complete=false 时必须提示"不能正式冻结"。
-4. **差异清单**：`freight_list_issues(run_id, code?, cursor?, limit?)` 分页读取；
-   cursor 失效（查询参数变化）时重新查询，不要把截断当完整。
-5. **解释**：`freight_get_evidence(run_id, group_id)` 四栏核对——原账单定位、运输/凭证、
-   规则与公式轨迹、当前决定。逐项说清"依据哪次运输、哪版规则、哪些证明"。
-6. **待人工关联**：`freight_list_match_candidates(case_id)` 列出 AMBIGUOUS/UNMATCHED 行；
-   P3 候选只是建议——把候选与依据展示给用户，用户决定后用
-   `freight_prepare_match(case_id, bill_line_id, trip_id)` 生成确认候选（管理页确认）。
-   不以"分数最高"代替人工确认。
-
-## 边界
-- 不重写金额公式，不叠加同组价差与疑似重复金额（组差额只计一次）。
-- NOT_BILLED_IN_PROVIDED_SCOPE 是提醒不是节省；缺证金额单列，不混入差额。
-- 展示时带 run_id、版本、覆盖率分母与未解决项数量。
+补资料或规则变更后的新运行需说明哪些结果变化、哪些旧决定已失效（STALE）。

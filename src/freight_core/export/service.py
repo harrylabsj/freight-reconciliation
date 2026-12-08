@@ -11,7 +11,9 @@ import hashlib
 import json
 import uuid
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
+from .. import DISPLAY_TZ
 from ..errors import InvalidInput, NotFound, VersionConflict
 from ..ingest.service import assets_amount_complete, bill_totals_match, input_digest
 from ..money import canonical_hash
@@ -20,10 +22,36 @@ from ..rules.registry import RuleRegistry
 from .xlsx import build_markdown, build_workbook
 
 
+def _handoff(case: dict, workbook: dict) -> dict:
+    end = datetime.datetime.fromisoformat(case["period_to"].replace("Z", "+00:00"))
+    final_day = end.astimezone(ZoneInfo(DISPLAY_TZ)) - datetime.timedelta(microseconds=1)
+    month = final_day.strftime("%Y-%m")
+    name = workbook["name"]
+    return {
+        "expert_name": "物流月结差异追踪",
+        "period": month,
+        "workbook_name": name,
+        "workbook_path": workbook["path"],
+        "action": f"在 WorkBuddy 打开「物流月结差异追踪」，上传完整工作簿 {name}，再发送下面这段话。",
+        "prompt": (f"请读取我上传的《{name}》，生成 {month} 账期的内部差异追踪台账。"
+                   "按案件与核算组建立争议项，结合我附上的承运商回函和已入账账单分别核对认可和实际冲减。"
+                   "如附有上期完整追踪工作簿，请一并带入历史。"),
+    }
+
+
+def _draft_next_step(amount_complete: bool, carrier_view: bool) -> str:
+    if not amount_complete:
+        return "补齐或更正原账单行，核对源合计后重新导入并运行对账。"
+    if carrier_view:
+        return "核对原账单及对应材料，确认现行运行版本后再导出正式版本。"
+    return "确认当前对账运行，冻结后导出内部完整工作簿。"
+
+
 class ExportService:
-    def __init__(self, db, file_store):
+    def __init__(self, db, file_store, *, on_release=None):
         self.db = db
         self.files = file_store
+        self.on_release = on_release
 
     def freeze_run(self, workspace_id: str, case_id: str, run_id: str, actor_id: str,
                    expected_revision: int | None = None) -> dict:
@@ -161,6 +189,7 @@ class ExportService:
                  json.dumps(payload, ensure_ascii=False), "PENDING", uuid.uuid4().hex, now),
             )
         return {"export_id": export_id, "confirmation_id": req_id, "status": "PREPARED",
+                "confirm_route": f"/admin/confirmations/{req_id}/confirm",
                 "mode": mode, "unresolved_group_count": unresolved}
 
     def release_export(self, confirmation_id: str, actor_id: str, nonce: str) -> dict:
@@ -176,6 +205,10 @@ class ExportService:
             payload = json.loads(req["payload"])
             export_id, run_id = payload["export_id"], payload["run_id"]
             if req["status"] == "CONFIRMED":
+                for entry in self.list_case_exports(req["workspace_id"], req["case_id"]):
+                    if entry["export_id"] == export_id:
+                        return {**entry, "status": "RELEASED", "mode": payload.get("mode"),
+                                "idempotent": True}
                 return {"export_id": export_id, "status": "RELEASED", "idempotent": True}
             if "mode" not in payload or canonical_hash(payload) != req["object_digest"]:
                 raise VersionConflict("export confirmation is stale; prepare the export again")
@@ -206,11 +239,16 @@ class ExportService:
                 rules = [r for r in rules if r["carrier_id"] == case["carrier_id"]]
                 rules = [{**r, "rate_minor": None, "confirmation_ref": None} for r in rules]
             summary = json.loads(run["summary"])
+            workbook = {"name": f"{export_id}.xlsx", "path": f"files/exports/{export_id}.xlsx"}
+            handoff = _handoff(case, workbook) if not draft and not carrier_view else None
+            next_step = _draft_next_step(bool(run["amount_complete"]), carrier_view) if draft else None
             data = build_workbook(run, results, groups, decisions,
                                   [self._asset(a) for a in assets], rules, run_history, case,
-                                  draft=draft, carrier_view=carrier_view, source_rows=source_rows)
+                                  draft=draft, carrier_view=carrier_view, source_rows=source_rows,
+                                  handoff=handoff, draft_next_step=next_step)
             md = build_markdown(run, summary, case, payload["unresolved_group_count"],
-                                draft=draft, carrier_view=carrier_view)
+                                draft=draft, carrier_view=carrier_view, results=results,
+                                groups=groups, source_rows=source_rows, draft_next_step=next_step)
             artifacts = []
             for kind, content in (("xlsx", data), ("md", md.encode("utf-8"))):
                 name = f"{export_id}.{kind}"
@@ -232,8 +270,41 @@ class ExportService:
                 (now, actor_id, "export_released", case["id"], run_id,
                  json.dumps({"export_id": export_id, "mode": payload["mode"]})),
             )
-        return {"export_id": export_id, "status": "RELEASED", "artifacts": artifacts,
-                "mode": payload["mode"], "note": "导出文件仅保存到本地。"}
+            if handoff is not None and self.on_release is not None:
+                self.on_release(case["id"], export_id, conn=self.db.conn)
+        response = {"export_id": export_id, "status": "RELEASED", "artifacts": artifacts,
+                    "mode": payload["mode"], "note": "导出文件仅保存到本地。"}
+        if handoff is not None:
+            response["handoff"] = handoff
+        if next_step is not None:
+            response["draft_next_step"] = next_step
+        return response
+
+    def list_case_exports(self, workspace_id: str, case_id: str) -> list[dict]:
+        rows = self.db.conn.execute(
+            "SELECT e.*, q.payload, r.amount_complete, c.period_to FROM exports e"
+            " JOIN cases c ON c.id=e.case_id AND c.workspace_id=e.workspace_id"
+            " JOIN runs r ON r.run_id=e.run_id"
+            " LEFT JOIN confirmation_requests q ON q.id=e.confirmation_ref"
+            " WHERE e.workspace_id=? AND e.case_id=? ORDER BY e.created_at DESC",
+            (workspace_id, case_id),
+        )
+        exports = []
+        for row in rows:
+            artifacts = json.loads(row["artifacts"])
+            entry = {key: row[key] for key in ("export_id", "status", "purpose",
+                                               "projection", "unresolved_group_count")}
+            entry["artifacts"] = artifacts
+            payload = json.loads(row["payload"]) if row["payload"] else {}
+            carrier_view = row["projection"] in ("carrier", "CARRIER_REDACTED")
+            if payload.get("mode") == "DRAFT":
+                entry["draft_next_step"] = _draft_next_step(bool(row["amount_complete"]), carrier_view)
+            elif payload.get("mode") == "REQUEST_FREEZE" and not carrier_view:
+                workbook = next((a for a in artifacts if a["kind"] == "xlsx"), None)
+                if workbook is not None:
+                    entry["handoff"] = _handoff(dict(row), workbook)
+            exports.append(entry)
+        return exports
 
     def read_artifact(self, workspace_id: str, export_id: str, name: str) -> bytes:
         relative_path = str(Path("files") / "exports" / name)

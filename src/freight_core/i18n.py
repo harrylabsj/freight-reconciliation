@@ -293,9 +293,9 @@ MESSAGES: dict[str, dict[str, str]] = {
         "zh": "分页查看已登记资产的列名、脱敏样例、行数与解析问题。",
     },
     "tool.freight_prepare_mapping": {
-        "en": "Submit field-mapping candidates (source column -> target field). Produces a draft"
-              " awaiting human confirmation only; never activates it.",
-        "zh": "提交字段映射候选（原列→目标字段）。仅生成待确认草稿，不激活。",
+        "en": "Prepare a local confirmation of original column labels, standard fields and the"
+              " yuan/minor unit of each money column.",
+        "zh": "按原始表头准备字段映射与各金额列的元／分口径，在本地管理页确认。",
     },
     "tool.freight_prepare_rate_rules": {
         "en": "Package the imported rate table into a rule confirmation candidate (with overlap"
@@ -345,5 +345,36 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Prepare export candidates (fixed projection and purpose). Nothing is sent"
               " automatically; releasing an export needs confirmation on the admin page.",
         "zh": "准备导出候选（固定投影与用途）。不自动发送；释放需管理页确认。",
+    },
+    "tool.freight_preview_asset": {
+        "en": "Preview the selected original Excel or CSV, sheet, header and source rows."
+              " Check one bill for data issues and declared totals, or try the synthetic demo.",
+        "zh": "预览 Excel 或 CSV 原表、工作表、表头和原始行，检查单张运费账单的异常及声明合计，也可运行合成演示。",
+    },
+    "tool.freight_find_cases": {
+        "en": "Find previous work by case title or by carrier and billing month. Show all matching cases.",
+        "zh": "按案件名称或承运商和账期找回案件，多条匹配时列出候选。",
+    },
+    "tool.freight_find_reusable_mappings": {
+        "en": "Find confirmed source mappings and money units from prior periods for this business and carrier.",
+        "zh": "查找同一主体、承运商和资料类型在此前账期确认的表头及金额单位。",
+    },
+    "tool.freight_prepare_mapping_reuse": {
+        "en": "Compare the current header, fields and units with a selected prior mapping and prepare"
+              " a local human confirmation when complete.",
+        "zh": "对照选中的上期模板，列出当期变更与缺项，资料完整后准备一次本地确认。",
+    },
+    "tool.freight_check_contract_coverage": {
+        "en": "Check prior clause dates and current confirmed rate coverage for the new billing period.",
+        "zh": "检查上期合同条款的有效区间，以及本期已确认费率的覆盖缺口。",
+    },
+    "tool.freight_get_overview": {
+        "en": "Read a run's reconciliation counts, yuan amounts and prioritized exceptions with source rows."
+              " Page through all exceptions in amount or evidence order.",
+        "zh": "查看本期已核对笔数、可比与待补证金额，按金额或证据排序查看前三笔异常及原始行，可翻页。",
+    },
+    "tool.freight_get_pilot_metrics": {
+        "en": "Read local aggregate first-bill, preflight, export and next-period metrics for the pilot.",
+        "zh": "查看当前工作区的首账出表、单表预检、正式导出与次账期复用匿名汇总。",
     },
 }

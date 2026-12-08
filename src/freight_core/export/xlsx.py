@@ -8,9 +8,12 @@ from __future__ import annotations
 import io
 import json
 from datetime import datetime
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from .. import DISPLAY_TZ
+from ..overview import (EVIDENCE_NOTES, attach_locations, build_overview, format_yuan,
+                        group_actions, priority_groups, yuan)
 from ..reconcile.sources import PRICE_UNITS, RunSourceRows, location_text
 
 SHEET_NAMES = ["总览", "逐行台账", "核算组", "待核差异", "待补证", "待匹配", "规则引用",
@@ -18,37 +21,11 @@ SHEET_NAMES = ["总览", "逐行台账", "核算组", "待核差异", "待补证
 
 _INJECTION_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
-# Evidence and price comparability are independent axes in the reconciliation contract.
-_EVIDENCE_NOTES = {
-    "COMPLETE": "履约与费用凭证未标记缺漏，适用费率另行核对",
-    "MISSING": "履约或费用凭证有缺项",
-    "CONFLICT": "履约或费用凭证存在冲突",
-}
-_MATERIAL_ACTIONS = {
-    "RATE_NOT_FOUND": "补充服务日对应线路、车型、费用项的合同费率表及生效日期，并确认条款。",
-    "RATE_AMBIGUOUS": "核对重叠费率条款和适用日期，确认这一笔应使用的版本。",
-    "RULE_UNCONFIRMED": "请经办人核对并确认本笔适用的合同费率条款。",
-    "BASIS_MISMATCH": "补齐账单与合同中的币种、含税或未税口径，并逐项核对。",
-    "MISSING_RECEIPT": "补充该车次和费用事件的有效票据，核对票面金额与事件编号。",
-    "WAIT_EVIDENCE_INVALID": "补充等待事件的进出场时间和对应记录，并核对时间顺序。",
-    "MISSING_POD": "补充与该车次对应的签收或履约凭证。",
-    "POD_CONFLICT": "核对互相矛盾的履约凭证，标明有效凭证及依据。",
-    "WEIGHT_CONFLICT": "对照原始称重单复核账单与运单的两组重量及单位，确认哪条记录需更正。",
-    "WEIGHT_EVIDENCE_MISSING": "补齐有效的重量数值、计量单位和对应称重记录，再与运单核对。",
-    "UNMATCHED": "提供账单行对应的运单或运输执行记录。",
-    "AMBIGUOUS": "核对候选运单，人工确认与该账单行对应的车次。",
-    "CONFLICT": "复核账单与运输台账的主体、车次及服务段。",
-    "REVERSAL_INVALID": "补齐冲销所指向的原账单行并核对金额。",
-    "TRIP_NOT_EXECUTED": "核对车次执行状态及实际履约记录。",
-    "UNSUPPORTED_FORMULA": "核对合同公式，交由经办人复算超出引擎范围的费用。",
-}
-
-
-def safe_cell(value) -> str | int | None:
+def safe_cell(value) -> str | int | Decimal | None:
     """文本单元格防公式注入；None 保持空（未知），不写 0。"""
     if value is None:
         return None
-    if type(value) is int:
+    if type(value) is int or isinstance(value, Decimal):
         return value
     text = str(value)
     if text.startswith(_INJECTION_PREFIXES):
@@ -78,19 +55,84 @@ def _export_summary(summary: dict, carrier_view: bool) -> dict:
     }
 
 
+def _yuan_cell(minor: int | None) -> Decimal | str:
+    return yuan(minor) if minor is not None else "未知"
+
+
+def _bill_locations(item: dict, *, separator: str) -> str:
+    return separator.join(loc["locator"] or f'{loc["line_id"]}（原始行号未知）'
+                          for loc in item["bill_locations"])
+
+
+def _original_column(locator: dict | None, field: str) -> str | None:
+    return (locator or {}).get("columns", {}).get(field)
+
+
+def _receipt_locations(group: dict, source_rows: RunSourceRows, carrier_view: bool) -> str | None:
+    if group["charge_code"] != "TOLL":
+        return None
+    receipts = source_rows.receipts.get((group["trip_id"], group["occurrence_id"]), [])
+    entries = []
+    for receipt in receipts:
+        locator = receipt["locator"]
+        entry = location_text(locator, carrier_view)
+        if not carrier_view and (column := _original_column(locator, "amount_minor")):
+            entry += f" · 金额原列 {column}"
+        entries.append(entry)
+    return "\n".join(entries) or None
+
+
+def _priorities(groups: list[dict], results: list[dict], source_rows: RunSourceRows,
+                carrier_view: bool) -> list[dict]:
+    items = priority_groups(groups, results)[:3]
+    attach_locations(items, source_rows, carrier_view=carrier_view)
+    return items
+
+
+def _display_rows(view: dict) -> list[list]:
+    comparable = view["comparable_line_count"]
+    total = view["bill_line_count"]
+    rows = [
+        ["已核对账单行", f"{comparable} / {total}" if comparable is not None and total is not None else "未知",
+         "含义", "采用已确认规则产生可比结果的账单行 / 已解析账单行"],
+        ["账单净额(元)", _yuan_cell(view["bill_total_minor"]),
+         "已解析账单净额(元)", _yuan_cell(view["parsed_bill_total_minor"])],
+        ["可比账单(元)", _yuan_cell(view["comparable_billed_minor"]),
+         "不可比账单(元)", _yuan_cell(view["noncomparable_billed_minor"])],
+        ["待补证账单(元)", _yuan_cell(view["pending_evidence_billed_minor"]),
+         "其中已可比(元)", _yuan_cell(view["pending_evidence_comparable_billed_minor"])],
+        ["待补证组数", view["pending_evidence_group_count"], "待补证口径",
+         "履约或费用凭证缺漏或冲突的核算组，每组以账单净额计一次，可能与可比或不可比金额重叠。"],
+        ["原始正向差额(元)", _yuan_cell(view["positive_difference_minor"]),
+         "原始反向差额(元)", _yuan_cell(view["negative_difference_minor"])],
+        ["原始净差额(元)", _yuan_cell(view["net_difference_minor"])],
+    ]
+    return rows
+
+
 def build_workbook(run: dict, results: list[dict], groups: list[dict],
                    decisions: list[dict], assets: list[dict], rules: list[dict],
                    run_history: list[dict], case: dict, *, draft: bool, carrier_view: bool,
-                   source_rows: RunSourceRows) -> bytes:
+                   source_rows: RunSourceRows, handoff: dict | None = None,
+                   draft_next_step: str | None = None) -> bytes:
     from openpyxl import Workbook
+    from openpyxl.comments import Comment
+    from openpyxl.styles import Alignment, Font, PatternFill
     wb = Workbook()
     wb.remove(wb.active)
 
     def add_sheet(name: str, header: list[str], rows: list[list]) -> None:
         ws = wb.create_sheet(title=name)
         ws.append(header)
-        for row in rows:
+        for cell in ws[1]:
+            cell.font = Font(color="FFFFFF", bold=True)
+            cell.fill = PatternFill("solid", fgColor="17354A")
+        ws.freeze_panes = "A2"
+        for row_number, row in enumerate(rows, 2):
             ws.append([safe_cell(v) for v in row])
+            for column, val in enumerate(row, 1):
+                if isinstance(val, Decimal):
+                    ws.cell(row_number, column).number_format = '#,##0.00'
 
     summary = _export_summary(json.loads(run["summary"]), carrier_view)
     coverage = {
@@ -125,7 +167,37 @@ def build_workbook(run: dict, results: list[dict], groups: list[dict],
     if not carrier_view:
         overview.append(["明确排除(分)", summary.get("out_of_scope_billed_minor"), "排除行数",
                          summary.get("out_of_scope_line_count")])
+    view = build_overview(summary, results, amount_complete=bool(run["amount_complete"]))
+    overview.extend(_display_rows(view))
+    if not carrier_view:
+        overview.append(["明确排除(元)", _yuan_cell(view["excluded_billed_minor"])])
+        priorities = _priorities(groups, results, source_rows, carrier_view)
+        if priorities:
+            overview.append(["先处理的核算组", "已知原始差额按绝对值优先；其余按账单净额绝对值排序。"])
+            for position, item in enumerate(priorities, 1):
+                bill_ref = _bill_locations(item, separator="\n")
+                if len(bill_ref) > 32_767:
+                    bill_ref = "全部原始行定位见逐行台账，按 group_id 筛选。"
+                overview.extend([
+                    [f"优先处理 {position}", item["group_id"], "原始差额(元)", _yuan_cell(item["delta_minor"])],
+                    ["账单净额(元)", _yuan_cell(item["billed_minor"]), "账单定位", bill_ref],
+                    ["原因", item["reason"], "下一步", item["next_step"]],
+                ])
+            overview.append(["全部差异与待核事项", "见待核差异、待补证、待匹配和逐行台账。"])
+    if draft_next_step:
+        overview.append(["草稿下一步", draft_next_step])
+    if handoff and not draft and not carrier_view:
+        overview.extend([
+            ["月结交接", handoff["action"], "完整工作簿", handoff["workbook_name"]],
+            ["发送给月结专家的话", handoff["prompt"]],
+        ])
     add_sheet(SHEET_NAMES[0], ["项目", "值", "项目2", "值2"], overview)
+    overview_sheet = wb[SHEET_NAMES[0]]
+    for column, width in (("A", 25), ("B", 57), ("C", 25), ("D", 65)):
+        overview_sheet.column_dimensions[column].width = width
+    for row in overview_sheet.iter_rows(min_row=2):
+        for cell in row:
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
 
     by_result = {r["group_id"]: r for r in results}
     by_rule = {f"{r['rule_id']}@{r['version']}": r for r in rules}
@@ -155,59 +227,79 @@ def build_workbook(run: dict, results: list[dict], groups: list[dict],
             bill_weight = line.get("weight") or {}
             trip_weight = trip.get("weight") or {}
             note = "多行共同计价，差额见核算组" if len(ids) > 1 else None
-            line_rows.append([line_id, g["trip_id"], g["charge_code"], g["occurrence_id"],
+            row = [line_id, g["trip_id"], g["charge_code"], g["occurrence_id"],
                               g["currency"], g["amount_basis"], line.get("amount_minor"), note,
                               gid, locator, trip_loc, r["rule_ref"], rule_loc, unit,
                               bill_weight.get("value"), bill_weight.get("unit"),
                               trip_weight.get("value"), trip_weight.get("unit"), line.get("weight_check"),
-                              r["delta_minor"] if len(ids) == 1 else None])
+                              r["delta_minor"] if len(ids) == 1 else None,
+                              _yuan_cell(line.get("amount_minor")),
+                              _yuan_cell(r["delta_minor"]) if len(ids) == 1 else None]
+            if not carrier_view:
+                row.extend([_original_column(line.get("locator"), "amount_minor"),
+                            _original_column(trip.get("locator"), "weight"),
+                            _original_column(source_rows.rule_locations.get(r["rule_ref"]), "rate_minor")])
+            line_rows.append(row)
         bill_ref = "\n".join(bill_locs)
         if len(bill_ref) > 32_767:
             bill_ref = f"全部 {len(ids)} 行定位见逐行台账，按 group_id 筛选。"
+        receipt_locs = _receipt_locations(g, source_rows, carrier_view)
         group_rows.append([gid, g["trip_id"], g["charge_code"], g["occurrence_id"],
                            g["match_state"], g["pod_state"], r["billed_minor"], r["expected_minor"],
                            r["delta_minor"], r["comparison_status"], r["evidence_status"],
-                           r["rule_ref"], r["result_digest"], unit, bill_ref, trip_loc, rule_loc])
+                           r["rule_ref"], r["result_digest"], unit, bill_ref, trip_loc, rule_loc,
+                           *[_yuan_cell(r[k]) for k in ("billed_minor", "expected_minor", "delta_minor")],
+                           receipt_locs])
         if r["delta_minor"] not in (None, 0):
             diff_rows.append([gid, r["billed_minor"], r["expected_minor"], r["delta_minor"],
                               labels, r["rule_ref"], r["result_digest"], bill_ref, trip_loc,
-                              rule_loc, unit, g["currency"]])
+                              rule_loc, unit, g["currency"],
+                              *[_yuan_cell(r[k]) for k in ("billed_minor", "expected_minor", "delta_minor")],
+                              receipt_locs])
         if r["evidence_status"] != "COMPLETE" or r["comparison_status"] != "COMPARABLE":
-            actions = [_MATERIAL_ACTIONS[i] for i in issues if i in _MATERIAL_ACTIONS]
+            actions = group_actions(issues)
             calculation = ("已按确认规则计算，应计与差额见本行" if r["comparison_status"] == "COMPARABLE"
                            else "暂不可比，应计与差额待定")
             ev_rows.append([gid, r["evidence_status"], labels, bill_ref, trip_loc,
                             r["rule_ref"], rule_loc, unit, r["billed_minor"],
-                            r["expected_minor"], r["delta_minor"], _EVIDENCE_NOTES.get(r["evidence_status"]),
-                            calculation, " ".join(actions) or "依据本行异常代码核对原始材料。"])
+                            r["expected_minor"], r["delta_minor"], EVIDENCE_NOTES.get(r["evidence_status"]),
+                            calculation, " ".join(actions) or "依据本行异常代码核对原始材料。",
+                            *[_yuan_cell(r[k]) for k in ("billed_minor", "expected_minor", "delta_minor")],
+                            receipt_locs])
     if not carrier_view:
         for line_id in sorted(source_rows.lines.keys() - included_lines):
             line = source_rows.lines[line_id]
             line_rows.append([line_id, line["trip_ref"], line["charge_code"], line["occurrence_id"],
                               line["currency"], line["amount_basis"], line["amount_minor"], "核算范围外",
-                              None, location_text(line["locator"])])
+                              None, location_text(line["locator"]), *([None] * 10),
+                              _yuan_cell(line["amount_minor"]) if line["currency"] == "CNY" else None,
+                              None, _original_column(line["locator"], "amount_minor")])
         for loc, error in source_rows.failures:
             ev_rows.append([None, "原始行待补正", error, location_text(loc), *([None] * 7),
-                            "原始行解析失败", "此行未进入核算", "按错误提示更正源文件对应行，再导入核对。"])
+                            "原始行解析失败", "此行未进入核算", "按错误提示更正源文件对应行，再导入核对。",
+                            "未知", "未知", "未知"])
     add_sheet(SHEET_NAMES[1], ["line_id", "trip_id", "charge_code", "occurrence_id",
                                "currency", "amount_basis", "amount_minor", "说明",
                                "group_id", "账单定位", "运单定位", "rule_ref", "费率行定位", "计价单位",
-                               "账单重量", "账单重量单位", "运单重量", "运单重量单位", "重量核验", "单行差额(分)"],
+                               "账单重量", "账单重量单位", "运单重量", "运单重量单位", "重量核验", "单行差额(分)",
+                               "原账单金额(元)", "单行差额(元)"]
+              + ([] if carrier_view else ["账单金额原列", "运单重量原列", "费率金额原列"]),
               line_rows)
 
     add_sheet(SHEET_NAMES[2],
               ["group_id", "trip_id", "charge_code", "occurrence_id", "match_state",
                "pod_state", "billed_minor", "expected_minor", "delta_minor",
                "comparison_status", "evidence_status", "rule_ref", "result_digest",
-               "计价单位", "账单定位", "运单定位", "费率行定位"], group_rows)
+               "计价单位", "账单定位", "运单定位", "费率行定位",
+               "账单净额(元)", "应计(元)", "差额(元)", "票据定位"], group_rows)
     add_sheet(SHEET_NAMES[3], ["group_id", "账单净额(分)", "应计(分)", "差额(分)",
                                "异常", "规则", "result_digest", "账单定位", "运单定位",
-                               "费率行定位", "计价单位", "币种"], diff_rows)
+                               "费率行定位", "计价单位", "币种",
+                               "账单净额(元)", "应计(元)", "差额(元)", "票据定位"], diff_rows)
     add_sheet(SHEET_NAMES[4], ["group_id", "证据状态", "异常", "来源定位", "运单定位",
                                "规则", "费率行定位", "计价单位", "账单净额(分)", "应计(分)", "差额(分)",
-                               "证据状态说明", "核算情况", "需补材料或复核动作"], ev_rows)
-    from openpyxl.comments import Comment
-    from openpyxl.styles import Alignment
+                               "证据状态说明", "核算情况", "需补材料或复核动作",
+                               "账单净额(元)", "应计(元)", "差额(元)", "票据定位"], ev_rows)
     evidence_sheet = wb[SHEET_NAMES[4]]
     evidence_sheet["B1"].comment = Comment("此列仅表示引擎对履约与费用凭证的检查结果。"
                                            "合同费率是否适用、金额能否核算，请同时查看核算情况和补证动作。", "WorkBuddy")
@@ -221,8 +313,8 @@ def build_workbook(run: dict, results: list[dict], groups: list[dict],
         if g["match_state"] in ("UNMATCHED", "AMBIGUOUS", "CONFLICT"):
             pm_rows.append([g["group_id"], g["match_state"], g["trip_id"],
                             g["billed_minor"], ";".join(
-                                ln for ln in json.loads(g["line_ids"]))])
-    add_sheet(SHEET_NAMES[5], ["group_id", "匹配状态", "trip_id", "账单净额(分)", "line_ids"],
+                                json.loads(g["line_ids"])), _yuan_cell(g["billed_minor"])])
+    add_sheet(SHEET_NAMES[5], ["group_id", "匹配状态", "trip_id", "账单净额(分)", "line_ids", "账单净额(元)"],
               pm_rows)
 
     add_sheet(SHEET_NAMES[6],
@@ -241,11 +333,12 @@ def build_workbook(run: dict, results: list[dict], groups: list[dict],
 
     ver_rows = []
     for h in run_history:
+        historical_summary = json.loads(h["summary"]) if h["summary"] else {}
         ver_rows.append([h["run_id"], h["status"], _fmt_ts(h["created_at"]),
-                         h["supersedes_run_id"],
-                         json.loads(h["summary"]).get("net_difference_minor")
-                         if h["summary"] else None])
-    add_sheet(SHEET_NAMES[8], ["run_id", "状态", "时间", "替代run", "净差额(分)"], ver_rows)
+                         h["supersedes_run_id"], historical_summary.get("net_difference_minor"),
+                         _yuan_cell(historical_summary.get("net_difference_minor")
+                                    if historical_summary.get("comparable_group_count") else None)])
+    add_sheet(SHEET_NAMES[8], ["run_id", "状态", "时间", "替代run", "净差额(分)", "净差额(元)"], ver_rows)
 
     add_sheet(SHEET_NAMES[9],
               ["asset_id", "kind", "original_name", "sha256", "byte_size", "detail_rows",
@@ -261,33 +354,57 @@ def build_workbook(run: dict, results: list[dict], groups: list[dict],
 
 
 def build_markdown(run: dict, summary: dict, case: dict, unresolved: int, *,
-                   draft: bool, carrier_view: bool) -> str:
+                   draft: bool, carrier_view: bool, results: list[dict], groups: list[dict],
+                   source_rows: RunSourceRows, draft_next_step: str | None = None) -> str:
     summary = _export_summary(summary, carrier_view)
-    cov_den = summary.get("abs_total_billed_minor", 0)
-    cov_num = summary.get("abs_comparable_billed_minor", 0)
-    cov = f"{cov_num / cov_den:.2%}" if cov_den else "未知"
-    excluded = "" if carrier_view else f" / 明确排除 {summary.get('out_of_scope_billed_minor', 0) / 100:.2f}"
+    view = build_overview(summary, results, amount_complete=bool(run["amount_complete"]))
+    ratio = view["amount_coverage_ratio"]
+    coverage = f"{ratio:.2%}" if ratio is not None else "未知"
     lines = [
         "# 海纳·运费对账 — 核对材料",
         "",
         "草稿，仅供内部复核。" if draft else "已冻结核对材料。",
         "",
-        f"- 案件：{case['id']}（{case['period_from']} ~ {case['period_to']}，"
-        f"承运商 {case['carrier_id']}）",
-        f"- 运行版本：{run['run_id']}（状态 {run['status']}）",
-        f"- 账单净额：{summary.get('source_signed_total_minor', 0) / 100:.2f} 元"
-        f"（可比 {summary.get('comparable_billed_minor', 0) / 100:.2f} / "
-        f"不可比 {summary.get('unresolved_billed_minor', 0) / 100:.2f}{excluded}）",
-        f"- 按此运行采用的已确认合同规则计算：正向差额 "
-        f"{summary.get('positive_difference_minor', 0) / 100:.2f} 元，反向差额 "
-        f"{summary.get('negative_difference_minor', 0) / 100:.2f} 元，净差额 "
-        f"{summary.get('net_difference_minor', 0) / 100:.2f} 元。",
-        f"- 金额覆盖：{cov}；未解决核算组 {unresolved} 个。",
-        f"- 金额完整性：{'完整' if run['amount_complete'] else '不完整——存在解析失败或源合计不平，本材料为草稿'}",
+        f"- 案件 {case['id']}，承运商 {case['carrier_id']}，账期 {case['period_from']} ~ {case['period_to']}。",
+        f"- 运行版本 {run['run_id']}（{run['status']}）。",
+        f"- 已核对 {view['comparable_line_count']} / {view['bill_line_count']} 条已解析账单行，"
+        f"覆盖已解析账单绝对金额的 {coverage}，有 {unresolved} 组暂不可比。",
+        f"- 账单净额 {format_yuan(view['bill_total_minor'])} 元，"
+        f"其中可比账单 {view['comparable_billed_yuan']} 元、不可比账单 {view['noncomparable_billed_yuan']} 元。"
+        if view["amount_complete"] else
+        f"- 账单净额未知。已解析账单净额 {view['parsed_bill_total_yuan']} 元，"
+        f"其中可比账单 {view['comparable_billed_yuan']} 元、不可比账单 {view['noncomparable_billed_yuan']} 元。",
+        f"- 待补证账单 {view['pending_evidence_billed_yuan']} 元，"
+        f"其中已可比 {view['pending_evidence_comparable_billed_yuan']} 元。"
+        "按履约或费用凭证缺漏或冲突的核算组计账单净额，每组一次，金额可与可比或不可比账单重叠。",
+        f"- 原始正向差额 {format_yuan(view['positive_difference_minor'], signed=True)} 元，"
+        f"反向差额 {view['negative_difference_yuan']} 元，净差额 {view['net_difference_yuan']} 元。",
+    ]
+    if not carrier_view:
+        lines.append(f"- 核算范围外账单 {view['excluded_billed_yuan']} 元。")
+    if draft_next_step:
+        lines.extend(["", f"**草稿下一步**　{draft_next_step}"])
+    if not carrier_view:
+        priorities = _priorities(groups, results, source_rows, carrier_view)
+        if priorities:
+            lines.extend(["", "## 先处理的核算组", "",
+                          "先按已知原始差额的绝对值排序，其余按账单净额的绝对值排序。", ""])
+            for i, item in enumerate(priorities, 1):
+                location = _bill_locations(item, separator="、")
+                if len(location) > 2_000:
+                    location = "完整行号见逐行台账，按 group_id 筛选。"
+                lines.extend([
+                    f"{i}. {item['group_id']}（账单 {item['billed_yuan']} 元，差额 {item['delta_yuan']} 元）",
+                    f"   - 原账单行　{location}",
+                    f"   - 原因　{item['reason']}",
+                    f"   - 下一步　{item['next_step']}",
+                ])
+            lines.extend(["", "全部差异与待核事项见工作簿的待核差异、待补证、待匹配和逐行台账。"])
+    lines.extend([
         "",
         "本材料供双方核对使用，请协助核对/补充依据；不构成付款指令，不构成财务审计意见，",
         "也不构成对承运商多收费的认定。待核差异以双方确认为准。",
         "",
-        f"生成时间：{_fmt_ts(run['created_at'])}（{DISPLAY_TZ}展示）",
-    ]
+        f"生成时间 {_fmt_ts(run['created_at'])}（{DISPLAY_TZ}展示）",
+    ])
     return "\n".join(lines) + "\n"

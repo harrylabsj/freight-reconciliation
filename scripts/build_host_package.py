@@ -7,6 +7,7 @@
   agents/freight-reconciliation.md 专家正文（frontmatter+正文）
   skills/<三技能>/SKILL.md
   engine/freight_core/            Core 副本（打包后自包含）
+  engine/freight_core/demo/       只读合成预检资料
   engine/adapters/mcp_server.py   连接器代码副本
   engine/adapters/admin_server.py 本地人工确认管理页
   engine/02_contracts/            工具输入契约副本（tools/list 用）
@@ -26,17 +27,26 @@ import shutil
 import stat
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "dist" / "host-plugin" / "freight-reconciliation"
 NAME = "freight-reconciliation"
-VERSION = "0.4.3"
+VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 
 LEAK_PATTERNS = ("/Users/", "REPLACE_WITH_", "HANDOFF_DELTA", "MANIFEST.sha256")
 
 SKILLS = ("freight-intake-and-rules", "freight-reconcile-and-explain",
           "freight-review-and-export")
+QUICK_PROMPTS = (
+    {"zh": "先帮我检查这张运费账单", "en": "Check this freight bill first"},
+    {"zh": "用账单、台账和费率核算本期差额",
+     "en": "Reconcile this period using the bill, trip ledger, and rates"},
+    {"zh": "继续上期对账，列出还缺的凭证",
+     "en": "Continue last period’s reconciliation and list the missing evidence"},
+)
 
 
 def fail(msg: str) -> None:
@@ -95,7 +105,7 @@ skills:
     for skill in SKILLS:
         copy_tree(expert / "skills" / skill, OUT / "skills" / skill)
 
-    # 3) engine/：Core + 连接器 + 契约
+    # 3) engine/：Core（含合成演示资料）+ 连接器 + 契约
     copy_tree(ROOT / "src" / "freight_core", OUT / "engine" / "freight_core")
     copy_tree(ROOT / "02_contracts", OUT / "engine" / "02_contracts")
     (OUT / "engine" / "adapters").mkdir()
@@ -217,20 +227,16 @@ skills:
         "displayName": {"zh": "海纳·物流专家", "en": "Haina · Logistics Expert"},
         "profession": {"zh": "物流运费对账专家", "en": "Freight Reconciliation Expert"},
         "displayDescription": {
-            "zh": "核对运输台账、承运商账单、合同费率与履约凭证，生成可追溯、可复算的运费差异清单，支持人工复核与导出。",
-            "en": "Reconcile carrier bills against contracts and evidence; deterministic, auditable differences."},
+            "zh": "上传运费原表，查疑似重复收费和缺失凭证。核对运输台账与合同费率，导出差异明细，下期可沿用表头。",
+            "en": "Check original freight bills, reconcile them against confirmed rates and trip records, and resume previous cases with an evidence checklist."},
         "categoryId": "12-IndustryConsultant",
         "avatar": "avatars/haina.png",
-        "defaultInitPrompt": {"zh": "把承运商9月账单与运输台账核对。",
-                              "en": "Reconcile the bill against trips."},
+        "defaultInitPrompt": QUICK_PROMPTS[0],
         "plugin": NAME,
         "tags": [{"zh": "运费对账", "en": "Freight Reconciliation"},
                  {"zh": "差异核对", "en": "Bill Differences"},
                  {"zh": "证据核查", "en": "Evidence Check"}],
-        "quickPrompts": [
-            {"zh": "把承运商9月账单与运输台账核对。", "en": "Reconcile the bill against trips."},
-            {"zh": "为什么这次等待费多了50元？", "en": "Why is the waiting fee higher?"},
-            {"zh": "生成发给承运商核对的材料。", "en": "Prepare the reconciliation material."}],
+        "quickPrompts": list(QUICK_PROMPTS),
     }
     (OUT / ".codebuddy-plugin").mkdir()
     (OUT / ".codebuddy-plugin" / "plugin.json").write_text(
@@ -254,12 +260,23 @@ skills:
         "export FREIGHT_ADMIN_TOKEN\n./scripts/admin-local.sh\n```\n\n"
         "随后访问 http://127.0.0.1:8765/。连接器与管理页须使用同一"
         " FREIGHT_RECON_ROOT；默认 ~/.local/share/freight-reconciliation。"
-        "仅在本人电脑运行，勿将案件库放在网络共享盘。\n",
+        "仅在本人电脑运行，勿将案件库放在网络共享盘。\n\n"
+        "没有实际文件时，在专家对话中输入「演示」，可运行随包的合成账单与台账预检。"
+        "演示资料位于 `engine/freight_core/demo/`，结果只用于展示预检。\n\n"
+        "表头分多页时，在同一工作表和表头行用 `column_offset` 取齐 `header_column_count` 列，保持原顺序。"
+        "正式登记前，用预检返回的 `import_fields` 和完整表头准备确认映射。"
+        "`order_ref` 等字段继续用于预检。下期沿用相同表头时，复用映射仍须使用用户提供的本期金额单位。\n\n"
+        "## Original files and next-period reuse\n\n"
+        "When the header spans several pages, keep the same worksheet and header row and use `column_offset` "
+        "to retrieve all `header_column_count` columns in their original order. Use the full header and the preview's "
+        "`import_fields` to prepare the formal mapping. Fields such as `order_ref` remain available for preflight "
+        "checks. For the next period, use the amount unit the user specifies for that period, even if the header "
+        "has stayed the same.\n",
         encoding="utf-8")
 
     # 8) 泄漏扫描（本机绝对路径/占位符）
     for f in OUT.rglob("*"):
-        if f.is_file() and f.suffix in (".md", ".json", ".py", ".sh", ".txt"):
+        if f.is_file() and f.suffix in (".md", ".json", ".py", ".sh", ".txt", ".csv"):
             text = f.read_text(encoding="utf-8", errors="ignore")
             for pat in LEAK_PATTERNS:
                 if pat in text:
@@ -276,10 +293,28 @@ def setup_venv() -> None:
     print(f"venv ready: {venv}")
 
 
+def write_archive(destination: Path) -> None:
+    """Write the installable directory, including dotfiles and executable script modes."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with ZipFile(destination, "w", compression=ZIP_DEFLATED) as archive:
+        for path in sorted(OUT.rglob("*")):
+            if not path.is_file():
+                continue
+            entry = ZipInfo(f"{NAME}/{path.relative_to(OUT).as_posix()}", (1980, 1, 1, 0, 0, 0))
+            entry.create_system = 3
+            entry.external_attr = (0o100755 if path.stat().st_mode & 0o111 else 0o100644) << 16
+            entry.compress_type = ZIP_DEFLATED
+            archive.writestr(entry, path.read_bytes())
+    print(f"Archive: {destination}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--setup-venv", action="store_true")
+    parser.add_argument("--zip", type=Path, dest="archive", help="also write a WorkBuddy installation ZIP")
     args = parser.parse_args()
     build()
+    if args.archive:
+        write_archive(args.archive)
     if args.setup_venv:
         setup_venv()

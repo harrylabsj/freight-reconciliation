@@ -46,54 +46,87 @@ class RunSourceRows:
         self.lines = {}
         self.trips = {}
         self.rule_locations = {}
+        self.receipts = {}
         self.failures = []
+        receipt_rows = {}
+        asset_columns = {}
+        payload = "COALESCE(s.normalized_payload,s.payload)"
         query = (
-            "SELECT s.kind, s.asset_id, s.sheet, s.row_number, s.payload, s.parse_status,"
-            " s.parse_error, a.original_name, a.selected_sheets, b.amount_minor, b.reversal_of"
+            "SELECT s.kind, s.asset_id, s.sheet, s.sheet_index, s.row_number,"
+            f" {payload} AS evidence_payload, s.normalized_payload IS NOT NULL AS normalized,"
+            " s.parse_status, s.parse_error, a.original_name, a.selected_sheets,"
+            " a.import_configuration, b.amount_minor, b.reversal_of"
             " FROM source_rows s JOIN assets a ON a.id=s.asset_id AND a.case_id=s.case_id"
-            " LEFT JOIN bill_lines b ON s.kind='bill' AND b.case_id=s.case_id"
-            " AND b.line_id=trim(json_extract(s.payload,'$.line_id')) AND b.asset_id=s.asset_id"
+            " LEFT JOIN bill_lines b ON s.kind='bill' AND s.normalized_payload IS NULL"
+            " AND b.case_id=s.case_id AND b.line_id=trim(json_extract(s.payload,'$.line_id'))"
+            " AND b.asset_id=s.asset_id"
             " WHERE s.case_id=? AND s.asset_id IN (SELECT value FROM json_each(?))"
-            " AND s.kind IN ('bill','trips','rates','waiting','receipts','pod')"
+            " AND (s.parse_status='FAILED' OR s.kind IN ('bill','trips','rates','receipts'))"
         )
         params = [case_id, json.dumps(source_ids)]
         if group is not None:
             query += (
-                " AND s.parse_status='OK' AND ((s.kind='bill' AND trim(json_extract(s.payload,"
-                "'$.line_id')) IN (SELECT value FROM json_each(?))) OR (s.kind='trips' AND"
-                " trim(json_extract(s.payload,'$.trip_id'))=?) OR (s.kind='rates' AND"
-                " trim(json_extract(s.payload,'$.rule_id'))=?))"
+                " AND s.parse_status='OK' AND ((s.kind='bill' AND trim(json_extract("
+                f"{payload},'$.line_id')) IN (SELECT value FROM json_each(?))) OR (s.kind='trips' AND"
+                f" trim(json_extract({payload},'$.trip_id'))=?) OR (s.kind='rates' AND"
+                f" trim(json_extract({payload},'$.rule_id'))=?) OR s.kind='receipts')"
             )
             params.extend([group["line_ids"], group["trip_id"],
                            rule_ref.rsplit("@", 1)[0] if rule_ref else None])
-        # Importing a later trip or draft rule replaces its earlier row. Replay
-        # that order only within the run's own source set.
+        # Resolve replacements only within the run's own source set.
         for s in conn.execute(query + " ORDER BY s.id", params):
             kind = s["kind"]
-            if s["parse_status"] == "OK" and kind not in ("bill", "trips", "rates"):
-                continue
-            raw = json.loads(s["payload"])
-            sheet_names = json.loads(s["selected_sheets"])
-            loc = {"asset_id": s["asset_id"], "file": s["original_name"], "sheet": s["sheet"],
-                   "sheet_index": sheet_names.index(s["sheet"]) + 1, "row": s["row_number"]}
+            loc = self._locator(s, asset_columns)
             if s["parse_status"] != "OK":
                 self.failures.append((loc, s["parse_error"]))
-            elif kind == "bill":
-                key = raw["line_id"].strip()
-                self.lines[key] = {"line_id": key, "amount_minor": s["amount_minor"],
-                                   "reversal_of": s["reversal_of"], "locator": loc,
-                                   "weight": weight_reading(raw), "trip_ref": raw.get("trip_ref"),
-                                   "charge_code": raw.get("charge_code"), "currency": raw.get("currency"),
-                                   "amount_basis": raw.get("amount_basis"),
-                                   "occurrence_id": raw.get("occurrence_id")}
+                continue
+            row = json.loads(s["evidence_payload"])
+            if kind == "bill":
+                key = row["line_id"].strip()
+                self.lines[key] = {"line_id": key, "locator": loc, "weight": weight_reading(row),
+                                   "trip_ref": row.get("trip_ref"), "charge_code": row.get("charge_code"),
+                                   "currency": row.get("currency"), "amount_basis": row.get("amount_basis"),
+                                   "occurrence_id": row.get("occurrence_id"), "evidence_ref": row.get("evidence_ref"),
+                                   "amount_minor": row["amount_minor"] if s["normalized"] else s["amount_minor"],
+                                   "reversal_of": row.get("reversal_of") if s["normalized"] else s["reversal_of"]}
             elif kind == "trips":
-                key = raw["trip_id"].strip()
-                self.trips[key] = {field: raw[field].strip() for field in
+                key = row["trip_id"].strip()
+                self.trips[key] = {field: row[field].strip() for field in
                                    ("trip_id", "route_id", "vehicle_class", "departed_at", "execution_status")}
-                self.trips[key].update(locator=loc, weight=weight_reading(raw))
+                self.trips[key].update(locator=loc, weight=weight_reading(row))
             elif kind == "rates":
-                version = int((raw.get("version") or "").strip() or "1") or 1
-                self.rule_locations[f"{raw['rule_id'].strip()}@{version}"] = loc
+                version = int(str(row.get("version") or "").strip() or "1") or 1
+                self.rule_locations[f"{row['rule_id'].strip()}@{version}"] = loc
+            elif kind == "receipts":
+                key = row["receipt_id"].strip()
+                receipt_rows[key] = {
+                    "receipt_id": key, "trip_id": row["trip_id"].strip(),
+                    "occurrence_id": row["occurrence_id"].strip(), "locator": loc,
+                    "amount_minor": int(row["amount_minor"]), "currency": row["currency"].strip().upper(),
+                    "amount_basis": row["amount_basis"].strip().upper(),
+                    "verified_status": (row.get("verified_status") or "").strip().upper(),
+                }
+        for receipt in receipt_rows.values():
+            event_key = (receipt["trip_id"], receipt["occurrence_id"])
+            self.receipts.setdefault(event_key, []).append(receipt)
+
+    @staticmethod
+    def _locator(source, asset_columns: dict) -> dict:
+        asset_id = source["asset_id"]
+        if asset_id not in asset_columns:
+            config = json.loads(source["import_configuration"] or "null")
+            metadata = {}
+            if config:
+                columns = {target: original for original, target in config["fields"].items()}
+                indexes = {name: index for index, name in enumerate(config["header"], start=1)}
+                metadata = {"header_row": config["header_row"], "columns": columns,
+                            "column_indexes": {field: indexes[name] for field, name in columns.items()}}
+            asset_columns[asset_id] = metadata
+        index = source["sheet_index"]
+        if index is None:
+            index = json.loads(source["selected_sheets"]).index(source["sheet"]) + 1
+        return {"asset_id": asset_id, "file": source["original_name"], "sheet": source["sheet"],
+                "sheet_index": index, "row": source["row_number"], **asset_columns[asset_id]}
 
     def bill_lines(self, line_ids: list[str], trip: dict | None) -> list[dict]:
         result = []

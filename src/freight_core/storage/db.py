@@ -12,25 +12,8 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS cases (
-  id TEXT PRIMARY KEY,
-  workspace_id TEXT NOT NULL,
-  title TEXT NOT NULL,
-  carrier_id TEXT NOT NULL,
-  currency TEXT NOT NULL DEFAULT 'CNY',
-  amount_basis TEXT NOT NULL,
-  period_from TEXT NOT NULL,
-  period_to TEXT NOT NULL,
-  history_coverage_from TEXT,
-  history_coverage_to TEXT,
-  status TEXT NOT NULL DEFAULT 'DRAFT',
-  case_revision INTEGER NOT NULL DEFAULT 1,
-  frozen_run_id TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS assets (
+ASSET_TABLE = """
+CREATE TABLE IF NOT EXISTS {table} (
   id TEXT PRIMARY KEY,
   workspace_id TEXT NOT NULL,
   case_id TEXT NOT NULL,
@@ -43,23 +26,48 @@ CREATE TABLE IF NOT EXISTS assets (
   scope_note TEXT,
   mime_type TEXT,
   selected_sheets TEXT NOT NULL DEFAULT '[]',
+  import_configuration TEXT,
   detail_rows INTEGER NOT NULL DEFAULT 0,
   parse_error_rows INTEGER NOT NULL DEFAULT 0,
   declared_total_minor INTEGER,
   parsed_total_minor INTEGER,
   amount_complete INTEGER NOT NULL DEFAULT 1,
   file_path TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'CONFIRMED',
-  UNIQUE (case_id, kind, sha256)
+  status TEXT NOT NULL DEFAULT 'CONFIRMED'
 );
+"""
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS cases (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  carrier_id TEXT NOT NULL,
+  organization_ref TEXT,
+  currency TEXT NOT NULL DEFAULT 'CNY',
+  amount_basis TEXT NOT NULL,
+  period_from TEXT NOT NULL,
+  period_to TEXT NOT NULL,
+  history_coverage_from TEXT,
+  history_coverage_to TEXT,
+  status TEXT NOT NULL DEFAULT 'DRAFT',
+  case_revision INTEGER NOT NULL DEFAULT 1,
+  frozen_run_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+""" + ASSET_TABLE.format(table="assets") + """
 CREATE TABLE IF NOT EXISTS source_rows (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   asset_id TEXT NOT NULL,
   case_id TEXT NOT NULL,
   sheet TEXT,
+  sheet_index INTEGER,
   row_number INTEGER NOT NULL,
   kind TEXT NOT NULL,
   payload TEXT NOT NULL,
+  normalized_payload TEXT,
+  original_cells TEXT,
   parse_status TEXT NOT NULL,
   parse_error TEXT,
   UNIQUE (asset_id, sheet, row_number)
@@ -73,6 +81,9 @@ CREATE TABLE IF NOT EXISTS mapping_versions (
   kind TEXT NOT NULL,
   structure_digest TEXT NOT NULL,
   fields TEXT NOT NULL,
+  header TEXT,
+  amount_units TEXT,
+  configuration_digest TEXT,
   confirmed INTEGER NOT NULL DEFAULT 0,
   confirmation_ref TEXT,
   created_at TEXT NOT NULL,
@@ -126,6 +137,7 @@ CREATE TABLE IF NOT EXISTS evidence_links (
   reviewer_ref TEXT,
   asset_id TEXT,
   row_number INTEGER,
+  source_ref TEXT,
   note TEXT
 );
 CREATE TABLE IF NOT EXISTS rate_rules (
@@ -324,6 +336,7 @@ CREATE TABLE IF NOT EXISTS confirmation_requests (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_assets_case ON assets(case_id);
+CREATE INDEX IF NOT EXISTS idx_assets_source ON assets(case_id, kind, sha256);
 CREATE INDEX IF NOT EXISTS idx_source_rows_asset ON source_rows(asset_id);
 CREATE INDEX IF NOT EXISTS idx_bill_lines_case ON bill_lines(case_id);
 CREATE INDEX IF NOT EXISTS idx_groups_run ON charge_groups(run_id);
@@ -387,6 +400,54 @@ class Database:
         self.close()
 
     def migrate(self) -> None:
-        """Create missing tables and indexes without rewriting historical rows."""
+        """Add missing structures without rewriting historical rows."""
         self.conn.executescript(SCHEMA)
-        self.conn.commit()
+        additions = {
+            "cases": {"organization_ref": "TEXT"},
+            "assets": {"import_configuration": "TEXT"},
+            "source_rows": {"sheet_index": "INTEGER", "normalized_payload": "TEXT",
+                            "original_cells": "TEXT"},
+            "mapping_versions": {"header": "TEXT", "amount_units": "TEXT",
+                                 "configuration_digest": "TEXT"},
+            "evidence_links": {"source_ref": "TEXT"},
+        }
+        if not self._legacy_asset_uniqueness(self.conn) and all(
+                columns.keys() <= set(self._table_columns(self.conn, table))
+                for table, columns in additions.items()):
+            return
+        with self.write() as conn:
+            if self._legacy_asset_uniqueness(conn):
+                self._migrate_asset_selections(conn)
+            for table, columns in additions.items():
+                current = self._table_columns(conn, table)
+                for column, type_name in columns.items():
+                    if column not in current:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {type_name}")
+
+    @staticmethod
+    def _table_columns(conn, table: str) -> list[str]:
+        return [row["name"] for row in conn.execute(f"PRAGMA table_info({table})")]
+
+    @staticmethod
+    def _legacy_asset_uniqueness(conn) -> bool:
+        for index in conn.execute("PRAGMA index_list(assets)"):
+            if index["origin"] == "u":
+                columns = [row["name"] for row in conn.execute(
+                    "SELECT name FROM pragma_index_info(?) ORDER BY seqno", (index["name"],))]
+                if columns == ["case_id", "kind", "sha256"]:
+                    return True
+        return False
+
+    def _migrate_asset_selections(self, conn) -> None:
+        """Allow non-overlapping sheets to use the same original file hash."""
+        objects = [row["sql"] for row in conn.execute(
+            "SELECT sql FROM sqlite_master WHERE tbl_name='assets'"
+            " AND type IN ('index', 'trigger') AND sql IS NOT NULL")]
+        conn.execute(ASSET_TABLE.format(table="assets_sheet_selection"))
+        new_columns = self._table_columns(conn, "assets_sheet_selection")
+        shared = ", ".join(name for name in self._table_columns(conn, "assets") if name in new_columns)
+        conn.execute(f"INSERT INTO assets_sheet_selection ({shared}) SELECT {shared} FROM assets")
+        conn.execute("DROP TABLE assets")
+        conn.execute("ALTER TABLE assets_sheet_selection RENAME TO assets")
+        for statement in objects:
+            conn.execute(statement)

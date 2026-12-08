@@ -1,7 +1,7 @@
 """海纳·运费对账 — 本地 stdio MCP 连接器（WorkBuddy 专家依赖此连接器，§18.2）。
 
 - 一个连接器只配置一个 MCP Server；stdio 上换行分隔 JSON-RPC 2.0。
-- 14 个工具输入契约取自 02_contracts/mcp-tools.draft.json（只读引用）。
+- 工具沿用归档契约，并发布当前连接器支持的原表、账期与复核入口。
 - 统一响应包络：成功 {schema_version, request_id, case_id, case_revision, data, warnings,
   coverage}；失败 {schema_version, request_id, error{code,message,retryable,field_path,
   recovery_action}}，与 MCP isError 一致，请求级错误不返回半个成功金额。
@@ -24,10 +24,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if (REPO_ROOT / "src" / "freight_core").is_dir():
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from freight_core import SCHEMA_VERSION  # noqa: E402
+from freight_core import EXPERT_VERSION, SCHEMA_VERSION  # noqa: E402
 from freight_core.errors import FreightError, InvalidInput  # noqa: E402
 from freight_core.i18n import resolve_lang, tool_description  # noqa: E402
 from freight_core.service import ReconciliationService  # noqa: E402
+from freight_core.tool_schemas import upgrade_schemas  # noqa: E402
 
 DEFAULT_ROOT = os.environ.get(
     "FREIGHT_RECON_ROOT",
@@ -43,6 +44,9 @@ TOOL_NAMES = [
     "freight_list_match_candidates", "freight_prepare_match", "freight_start_run",
     "freight_get_job", "freight_get_summary", "freight_list_issues",
     "freight_get_evidence", "freight_prepare_review", "freight_prepare_export",
+    "freight_preview_asset", "freight_find_cases", "freight_find_reusable_mappings",
+    "freight_prepare_mapping_reuse", "freight_check_contract_coverage",
+    "freight_get_overview", "freight_get_pilot_metrics",
 ]
 
 
@@ -69,8 +73,6 @@ def _load_tool_schemas() -> dict:
             raw = json.loads(path.read_text(encoding="utf-8"))
             tools = raw if isinstance(raw, list) else raw.get("tools", [])
             indexed = {t["name"]: t for t in tools if isinstance(t, dict) and "name" in t}
-            if env_dir and path == Path(env_dir) / "mcp-tools.draft.json":
-                return indexed
             # The archived contract describes proposed operations. Advertise the
             # local workflow: confirm file headers first, then import and approve its rules.
             text_field = {"type": "string", "minLength": 1}
@@ -96,7 +98,7 @@ def _load_tool_schemas() -> dict:
             evidence["properties"]["issue_id"] = {"type": ["string", "integer"]}
             evidence["required"] = []
             evidence["anyOf"] = [{"required": ["run_id", "group_id"]}, {"required": ["issue_id"]}]
-            return indexed
+            return upgrade_schemas(indexed)
     return {}
 
 
@@ -106,22 +108,7 @@ class McpServer:
         self.schemas = _load_tool_schemas()
         # 工具描述英文默认；FREIGHT_LANG / 进程 locale 可切到中文（MCP 无逐请求语言通道）。
         self.lang = resolve_lang(env=os.environ)
-        self.dispatch = {
-            "freight_create_case": self.service.freight_create_case,
-            "freight_register_asset": self.service.freight_register_asset,
-            "freight_inspect_asset": self.service.freight_inspect_asset,
-            "freight_prepare_mapping": self.service.freight_prepare_mapping,
-            "freight_prepare_rate_rules": self.service.freight_prepare_rate_rules,
-            "freight_list_match_candidates": self.service.freight_list_match_candidates,
-            "freight_prepare_match": self.service.freight_prepare_match,
-            "freight_start_run": self.service.freight_start_run,
-            "freight_get_job": self.service.freight_get_job,
-            "freight_get_summary": self.service.freight_get_summary,
-            "freight_list_issues": self.service.freight_list_issues,
-            "freight_get_evidence": self.service.freight_get_evidence,
-            "freight_prepare_review": self.service.freight_prepare_review,
-            "freight_prepare_export": self.service.freight_prepare_export,
-        }
+        self.dispatch = {name: getattr(self.service, name) for name in TOOL_NAMES}
 
     # ------------------------------------------------------------ MCP 协议
     def handle(self, message: dict) -> dict | None:
@@ -131,7 +118,7 @@ class McpServer:
             return self._result(msg_id, {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "freight-reconciliation", "version": SCHEMA_VERSION},
+                "serverInfo": {"name": "freight-reconciliation", "version": EXPERT_VERSION},
             })
         if method == "notifications/initialized" or (msg_id is None
                                                      and str(method).startswith("notifications/")):
@@ -223,31 +210,57 @@ class McpServer:
                 header = json.loads(header)
             except json.JSONDecodeError:
                 header = [c for c in header.split(",") if c.strip()]
-            if not isinstance(header, list):
-                raise ValueError("header must be a JSON array of column names")
-            args["header"] = [str(h).strip() for h in header]
+            if not isinstance(header, list) or any(not isinstance(h, str) for h in header):
+                raise InvalidInput("header must be a JSON array of column names", field_path="header")
+            args["header"] = header
         fields = args.get("fields")
+        if isinstance(fields, str):
+            try:
+                fields = json.loads(fields)
+            except json.JSONDecodeError as exc:
+                raise InvalidInput("fields must be a JSON object or list", field_path="fields") from exc
+            args["fields"] = fields
         if isinstance(fields, list):
             mapping = {}
+            units = args.get("amount_units", {})
+            if not isinstance(units, dict):
+                raise InvalidInput("amount_units must be an object", field_path="amount_units")
+            units = dict(units)
             for item in fields:
-                if isinstance(item, dict) and "source_column" in item:
-                    mapping[str(item["source_column"])] = str(
-                        item.get("target_field", item["source_column"]))
+                if isinstance(item, dict):
+                    source, target = item.get("source_column"), item.get("target_field")
+                    if not isinstance(source, str) or not isinstance(target, str):
+                        raise InvalidInput("mapping requires a source_column and target_field", field_path="fields")
+                    if target in ("amount_minor", "rate_minor", "cap_minor"):
+                        declared = item.get("unit")
+                        unit = {"元": "yuan", "分": "minor", "fen": "minor", "yuan": "yuan",
+                                "minor": "minor"}.get(str(declared).strip().lower())
+                        typed = {"MONEY_YUAN": "yuan", "MONEY_MINOR": "minor"}.get(item.get("data_type"))
+                        if declared is not None and unit is None:
+                            raise InvalidInput("use yuan or minor for a money column", field_path="fields.unit")
+                        supplied = {u for u in (unit, typed, units.get(target)) if u is not None}
+                        if len(supplied) > 1:
+                            raise InvalidInput("conflicting money units", field_path="amount_units")
+                        if supplied:
+                            units[target] = supplied.pop()
                 elif isinstance(item, str):
-                    mapping[item] = item
+                    source = target = item
+                else:
+                    raise InvalidInput("invalid mapping field", field_path="fields")
+                if source in mapping:
+                    raise InvalidInput("duplicate mapping source column", field_path="fields")
+                mapping[source] = target
             args["fields"] = mapping
-        elif isinstance(fields, str):
-            try:
-                args["fields"] = json.loads(fields)
-            except json.JSONDecodeError:
-                args["fields"] = None
+            if units:
+                args["amount_units"] = units
         return args
 
     def _case_revision(self, case_id: str | None) -> int | None:
         if not case_id:
             return None
         row = self.service.db.conn.execute(
-            "SELECT case_revision FROM cases WHERE id=?", (case_id,)).fetchone()
+            "SELECT case_revision FROM cases WHERE id=? AND workspace_id=?",
+            (case_id, self.service.workspace_id)).fetchone()
         return row[0] if row else None
 
     @staticmethod

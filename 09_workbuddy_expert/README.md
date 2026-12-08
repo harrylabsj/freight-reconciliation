@@ -1,18 +1,27 @@
-# 海纳·物流专家 — WorkBuddy 专家定稿（v0.2.0）
+# 海纳·物流专家 WorkBuddy 专家包 v0.5.0
 
-本目录是针对已实现 Core（src/freight_core + adapters）的专家资产定稿；`06_workbuddy_drafts/` 保持交接基线不动。
-市场包由 `scripts/build_host_package.py` 构建到 `dist/host-plugin/freight-reconciliation/`。现已补齐头像、行业分类、展示文案和作者邮箱，且通过本机 WorkBuddy 专家包校验。2026-09-20 已向 WorkBuddy 开放平台提交 v0.2.0 审核，专家 ID `oe_8b7cbde9e305a91d`；平台状态为「审核中」，尚未公开发布。市场展示名「海纳·物流专家」，职称「物流运费对账专家」，展示分类「行业顾问」，服务类目「工具 - 办公」。客户试点与跨平台验证仍待完成；实机结果见 HOST-VERIFICATION.md。
+市场展示名为「海纳·物流专家」，职称为「物流运费对账专家」，专家 ID 为 `oe_8b7cbde9e305a91d`。展示分类为「行业顾问」，服务类目为「工具 - 办公」。本版构建沿用现有连接器、插件和技能 ID。
 
+## 使用入口
+
+- **先帮我检查这张运费账单**。选择 Excel 或 CSV 原表，查看原行、列映射、元／分换算、金额合计和待补资料。
+- **用账单、台账和费率核算本期差额**。对齐账期和资料，在本地管理页确认映射与费率后核算。
+- **继续上期对账，列出还缺的凭证**。按承运商和账期找回既有案件，查看优先补证项与全部明细。
+
+没有实际文件时，在专家对话中输入「演示」。连接器用随包合成账单和台账运行同一预检，检查 12.50 元的换算、同单多费、冲销、重复及缺运单号等线索。演示只做预检，独立于真实案件和试点指标。内部 Excel 冻结并出具后，可由用户附到「物流月结差异追踪」，用于跟进承运商回函与下月冲减。
+
+表头超过一页时，保持工作表和表头行，用 `column_offset` 分页读取，按原顺序拼齐 `header_column_count` 列。正式登记前，用预检返回的 `import_fields` 和完整表头准备确认映射。`order_ref` 等预检专用字段可继续用于检查账单。下期即使沿用相同表头，也要说明本期金额按元还是按分，复用映射时使用用户提供的本期单位。
+
+## Original files and next-period reuse
+
+For headers that span several pages, keep the same worksheet and header row. Use `column_offset` to read the columns in order until you have all `header_column_count` columns. Prepare the formal mapping with the full header and the preview's `import_fields`. Fields such as `order_ref` remain available for preflight checks. When starting a new period, specify the amount unit used in this period's file, even if the header has stayed the same. Apply that unit when preparing the reused mapping.
+
+## 构建与运行
+
+```bash
+python3 scripts/build_host_package.py
 ```
-09_workbuddy_expert/
-├── expert/AGENT.md                     专家正文定稿
-├── skills/freight-intake-and-rules/SKILL.md     导入与口径确认
-├── skills/freight-reconcile-and-explain/SKILL.md 运行与差异解释
-├── skills/freight-review-and-export/SKILL.md    补证复核与导出
-├── connector/mcp-connector.json        本地 stdio 连接器声明草稿
-└── HOST-VERIFICATION.md                WorkBuddy 实机验证清单（§18.2，初始 NOT_RUN）
-```
 
-首版路径（§18.2）：本地 Core → stdio MCP 连接器（adapters/mcp_server.py，14 工具）→ 一个专家依赖该连接器。
-模型可 prepare 映射/规则/关联/复核/导出；人工确认只在本地管理页（adapters/admin_server.py）。
-Buddy 应用封装后置（§18.3），需试点显示重复使用依据。
+产物位于 `dist/host-plugin/freight-reconciliation/`。`.codebuddy-plugin/plugin.json` 定义市场卡片和入口，`.mcp.json` 启动本地 stdio MCP 连接器。合成 CSV 随引擎位于 `engine/freight_core/demo/`。构建包的 `README.md` 说明本机依赖和管理页启动步骤。
+
+模型在连接器中读取事实、运行核算或准备候选。人工确认在本地管理页进行，包括映射、费率、关联、复核、冻结及正式导出。实机验证步骤与已有记录见 [HOST-VERIFICATION.md](./HOST-VERIFICATION.md)。`06_workbuddy_drafts/` 保存原始交接草稿。

@@ -119,17 +119,22 @@ class ReconcileEngine:
                     if ev is not None:
                         event["elapsed_seconds"] = ev["elapsed_seconds"]
                         event["time_evidence_verified"] = ev["state"] == "VERIFIED"
-                        if ev["file_ref"]:
+                        if ev["source_ref"]:
+                            event["source_refs"].append(ev["source_ref"])
+                        elif ev["file_ref"]:
                             event["source_refs"].append(f"waiting#{ev['file_ref']}")
                 elif g["charge_code"] == "TOLL":
                     rcps = receipts.get((g["trip_id"], g["occurrence_id"]), [])
-                    valid = [r for r in rcps if r["state"] == "VERIFIED"
-                             and r["amount_minor"] is not None]
-                    if valid:
-                        event["receipt_minor"] = sum(r["amount_minor"] for r in valid)
+                    verified = [r for r in rcps if r["state"] == "VERIFIED"
+                                and r["amount_minor"] is not None]
+                    event["source_refs"].extend(
+                        r["source_ref"] or f"receipt#{r['content_digest'][:16]}" for r in verified)
+                    if any(r["currency"] != g["currency"] or r["amount_basis"] != g["amount_basis"]
+                           for r in verified):
+                        event["receipt_basis_conflict"] = True
+                    elif verified:
+                        event["receipt_minor"] = sum(r["amount_minor"] for r in verified)
                         event["receipt_verified"] = True
-                        for r in valid:
-                            event["source_refs"].append(f"receipt#{r['content_digest'][:16]}")
             g["event"] = event
             groups.append(g)
         return groups, out_of_scope
@@ -221,12 +226,16 @@ class ReconcileEngine:
             return finish("RULE_UNCONFIRMED")
         r["rule_ref"] = f"{rule['rule_id']}@{rule['version']}"
         refs.update(rule.get("source_refs", []))
-        if rule["currency"] != g["currency"] or rule["amount_basis"] != g["amount_basis"]:
+        if (g["amount_basis"] not in ("GROSS", "NET") or rule["currency"] != g["currency"]
+                or rule["amount_basis"] != g["amount_basis"]):
             return finish("BASIS_MISMATCH")
         if FORMULA_FOR_CHARGE.get(g["charge_code"]) != rule["formula"]:
             return finish("UNSUPPORTED_FORMULA")
         event = dict(g.get("event") or {})
         refs.update(event.get("source_refs", []))
+        if g["charge_code"] == "TOLL" and event.get("receipt_basis_conflict"):
+            r["evidence_status"] = EVIDENCE_CONFLICT
+            return finish("BASIS_MISMATCH")
         expected, step_trace, issue = compute_expected(rule, g["charge_code"], event)
         if issue is not None:
             if issue in ("WAIT_EVIDENCE_INVALID", "MISSING_RECEIPT") and r["evidence_status"] != EVIDENCE_CONFLICT:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "freight-reconciliation"
-version = "0.4.3"
+version = "0.5.0"
 description = "Payer-side deterministic freight reconciliation core: import, re-calculation, evidence-linked differences. Local-first, no auto-payment."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -50,6 +50,7 @@ package-dir = { freight_core = "src/freight_core", adapters = "adapters", freigh
 
 [tool.setuptools.package-data]
 freight_contracts = ["*.json"]
+freight_core = ["demo/*.csv"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

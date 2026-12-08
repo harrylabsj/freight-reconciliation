@@ -44,7 +44,7 @@ import sqlite3,subprocess,sys
 ## 两个服务
 
 - **MCP 连接器**（WorkBuddy 专家依赖）：`PYTHONPATH=src .venv/bin/python adapters/mcp_server.py`
-  （stdio，14 工具；长任务返回 job_id 轮询）
+  （stdio，v0.5.0 提供 21 个工具；长任务返回 job_id 轮询）
 - **本地管理页**（人类唯一确认入口）：`FREIGHT_ADMIN_TOKEN=口令 PYTHONPATH=src \
   .venv/bin/python adapters/admin_server.py` → http://127.0.0.1:8765/
   （仅 127.0.0.1；会话+CSRF+Origin 检查；prepare/confirm 分离）

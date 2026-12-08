@@ -10,7 +10,7 @@
 | 1.2 | 相对路径与打包后资源位置（02_contracts、09_workbuddy_expert 随包可达） | 打包安装后 tools/list | NOT_RUN |
 | 1.3 | Windows 路径与编码（盘符/空格/中文路径的文件选择与读取） | Windows 11 实机 | NOT_RUN |
 | 1.4 | macOS 路径与权限提示（TCC 文件访问） | macOS 实机 | NOT_RUN |
-| 1.5 | stdio 连接器绑定：initialize → tools/list 14 工具 → tools/call | 宿主连接器配置页 | NOT_RUN |
+| 1.5 | stdio 连接器绑定：initialize → tools/list → tools/call | 宿主连接器配置页；v0.5.0 应列出 21 个工具 | NOT_RUN |
 
 ## 2. 文件与任务
 | # | 验证项 | 方法 | 状态 |
@@ -27,6 +27,7 @@
 | 3.2 | RUN 中断（RUNNING → RECOVERY_REQUIRED）后按检查点恢复或安全失败 | 重启注入 | NOT_RUN |
 | 3.3 | 输出文件展示：导出 XLSX/MD 在宿主内可打开、路径正确 | 导出后打开 | NOT_RUN |
 | 3.4 | 专家召唤与技能路由：三技能按用户意图正确触发 | 会话测试 | NOT_RUN |
+| 3.5 | v0.5.0 市场卡片：三个新入口和「演示」 | 点击三个入口；无文件时在对话中选择「演示」，核对原始行、元／分换算和缺证。演示不产生案件或运行 | NOT_RUN |
 
 ## 4. 边界行为
 | # | 验证项 | 方法 | 状态 |

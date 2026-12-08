@@ -1,4 +1,4 @@
-"""ReconciliationService 门面：与 14 个 MCP 工具一一对应的核心操作 + 管理确认路由。
+"""ReconciliationService 门面：MCP 工具的核心操作与独立管理确认路由。
 
 prepare/confirm 分离（§12.2）：本模块 prepare_* 只产候选；confirm 只经
 ConfirmationRouter（管理页）执行。workspace_id 来自服务端认证上下文。
@@ -9,20 +9,27 @@ import base64
 import datetime
 import json
 import threading
+import time
 import uuid
+from contextlib import nullcontext
+from importlib import resources
 
-from . import ENGINE_VERSION, SCHEMA_VERSION
+from . import ENGINE_VERSION, EXPERT_VERSION, SCHEMA_VERSION
 from .domain import (CASE_DRAFT, CASE_READY, CASE_REVIEW_REQUIRED, CASE_RUNNING,
                      JOB_FAILED, JOB_PARTIAL, JOB_QUEUED, JOB_RUNNING, JOB_SUCCEEDED,
                      MAX_PAGE_LIMIT, OBJECT_CONFIRMED, RUN_FAILED, RUN_PARTIAL,
                      RUN_SUCCEEDED)
-from .errors import (AccessDenied, IdempotencyConflict, InvalidInput, NotFound,
+from .errors import (AccessDenied, FreightError, IdempotencyConflict, InvalidInput, NotFound,
                      VersionConflict)
 from .export.service import ExportService
 from .ingest.service import IngestService, assets_amount_complete, bill_totals_match, input_digest
-from .mapping.service import MappingService
+from .ingest.preview import preview_asset
+from .mapping.service import MappingService, mapping_configuration
 from .matching.engine import MatchEngine
 from .money import canonical_hash
+from .overview import load_run_overview
+from .periods import PeriodService
+from .pilot import PilotMetrics
 from .reconcile.engine import ReconcileEngine
 from .reconcile.sources import PRICE_UNITS, RunSourceRows, location_text
 from .review.service import ReviewService
@@ -67,12 +74,14 @@ class ReconciliationService:
         self.db = Database(f"{root}/freight.db")
         self.files = FileStore(root)
         self.mappings = MappingService(self.db)
+        self.periods = PeriodService(self.db, self.mappings)
+        self.pilot = PilotMetrics(self.db, workspace_id, actor_id, EXPERT_VERSION)
         self.ingest = IngestService(self.db, self.files, self.mappings)
         self.matching = MatchEngine(self.db)
         self.rules = RuleRegistry(self.db)
         self.reconcile = ReconcileEngine(self.db)
         self.reviews = ReviewService(self.db)
-        self.exports = ExportService(self.db, self.files)
+        self.exports = ExportService(self.db, self.files, on_release=self.pilot.record_internal_export)
         self._recover_interrupted_jobs()
 
     def _recover_interrupted_jobs(self) -> None:
@@ -121,35 +130,40 @@ class ReconciliationService:
                             currency: str = "CNY",
                             history_coverage: tuple[str, str] | None = None,
                             idempotency_key: str | None = None,
+                            organization_ref: str | None = None,
                             **_) -> dict:
         from .money import instant
         if currency != "CNY":
             raise InvalidInput("first version supports CNY only")
-        instant(period_from)
-        instant(period_to)
-        if period_to <= period_from:
+        if instant(period_to) <= instant(period_from):
             raise InvalidInput("period_to must be after period_from")
-        digest = canonical_hash({"title": title, "carrier": carrier_id,
-                                 "from": period_from, "to": period_to,
-                                 "basis": amount_basis})
-        if idempotency_key:
-            existing = self._idem_lookup("create_case", idempotency_key, digest)
-            if existing:
-                return (self.get_case(existing["case_id"])
-                        if isinstance(existing, dict) and "case_id" in existing
-                        else existing)
+        if amount_basis not in ("GROSS", "NET"):
+            raise InvalidInput("amount_basis must be GROSS or NET", field_path="amount_basis")
+        request = {"title": title, "carrier": carrier_id, "from": period_from,
+                   "to": period_to, "basis": amount_basis}
+        if organization_ref is not None:
+            if not isinstance(organization_ref, str) or not organization_ref.strip():
+                raise InvalidInput("organization_ref must be a nonempty organization reference")
+            organization_ref = organization_ref.strip()
+            request["organization_ref"] = organization_ref
+        digest = canonical_hash(request)
         case_id = _new_id("CASE")
         now = _now()
-        with self.db.conn:
+        with self.db.write():
+            if idempotency_key:
+                existing = self._idem_lookup("create_case", idempotency_key, digest)
+                if existing:
+                    return (self.get_case(existing["case_id"])
+                            if isinstance(existing, dict) and "case_id" in existing else existing)
             self.db.conn.execute(
                 "INSERT INTO cases (id, workspace_id, title, carrier_id, currency,"
                 " amount_basis, period_from, period_to, history_coverage_from,"
-                " history_coverage_to, status, case_revision, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " history_coverage_to, status, case_revision, created_at, updated_at, organization_ref)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (case_id, self.workspace_id, title, carrier_id, currency, amount_basis,
                  period_from, period_to, history_coverage[0] if history_coverage else None,
                  history_coverage[1] if history_coverage else None,
-                 CASE_DRAFT, 1, now, now))
+                 CASE_DRAFT, 1, now, now, organization_ref))
             self.db.conn.execute(
                 "INSERT INTO audit_events (at, actor_id, event, case_id, detail)"
                 " VALUES (?,?,?,?,?)",
@@ -164,27 +178,147 @@ class ReconciliationService:
                                declared_total_minor: int | None = None,
                                expected_revision: int | None = None,
                                idempotency_key: str | None = None, **kw) -> dict:
-        return self.ingest.register_asset(
+        self._require_case(case_id)
+        previously_submitted = idempotency_key and self.db.conn.execute(
+            "SELECT 1 FROM idempotency_keys WHERE workspace_id=? AND operation='register_asset'"
+            " AND idempotency_key=?", (self.workspace_id, idempotency_key)).fetchone()
+        asset = self.ingest.register_asset(
             self.workspace_id, case_id, kind, upload_path, self.actor_id,
             declared_total_minor=declared_total_minor, scope_note=kw.get("scope_note"),
-            idempotency_key=idempotency_key, expected_revision=expected_revision)
+            idempotency_key=idempotency_key, expected_revision=expected_revision,
+            sheet_name=kw.get("sheet_name"), header_row=kw.get("header_row", 1),
+            amount_unit=kw.get("amount_unit"),
+            on_selected=(lambda sha: self.pilot.record_selection(case_id, sha))
+            if kind == "bill" and not previously_submitted else None,
+            on_imported=(lambda asset_id, conn: self.pilot.record_import(case_id, asset_id, conn=conn))
+            if kind == "bill" else None)
+        if kind == "bill" and asset.get("reimported") and idempotency_key and not previously_submitted:
+            self.pilot.record_repeat("import", idempotency_key, case_id=case_id)
+        return asset
+
+    def freight_preview_asset(self, upload_path: str | None = None, kind: str = "bill",
+                              demo: bool = False, case_id: str | None = None, **options) -> dict:
+        if not isinstance(demo, bool):
+            raise InvalidInput("demo must be a boolean", field_path="demo")
+        if demo and (upload_path is not None or case_id is not None or kind not in ("bill", "trips")):
+            raise InvalidInput("use a separate demo preview with kind BILL or TRIPS")
+        if not demo and not upload_path:
+            raise InvalidInput("select a local file", field_path="upload_handle")
+        if case_id is not None:
+            self._require_case(case_id)
+        started = time.monotonic()
+        selected_at = datetime.datetime.now(datetime.timezone.utc)
+        fingerprint = None
+
+        def selected_source(digest):
+            nonlocal fingerprint
+            fingerprint = digest
+            self.pilot.record_selection(case_id, digest, at=selected_at, demo=demo)
+
+        if demo:
+            sample = resources.files("freight_core").joinpath("demo", f"{kind}.csv")
+            file_context = resources.as_file(sample)
+            if kind == "bill":
+                options.setdefault("amount_units", {"amount_minor": "yuan"})
+                options.setdefault("currency", "CNY")
+                options.setdefault("amount_basis", "GROSS")
+        else:
+            file_context = nullcontext(upload_path)
+        try:
+            with file_context as selected:
+                result = preview_asset(selected, kind=kind,
+                                       on_selected=selected_source if kind == "bill" else None,
+                                       **options)
+        except FreightError:
+            if fingerprint is not None:
+                self.pilot.record_preflight_failure(fingerprint, case_id=case_id, demo=demo)
+            raise
+        if (result.get("precheck") or {}).get("status") == "complete":
+            self.pilot.record_preflight(result["source_digest"], (time.monotonic() - started) * 1000,
+                                        case_id=case_id, demo=demo)
+        return {**result, "demo": demo}
+
+    def freight_find_cases(self, **filters) -> dict:
+        return self.periods.find_cases(self.workspace_id, **filters)
+
+    def freight_find_reusable_mappings(self, case_id: str, kind: str) -> dict:
+        return self.periods.find_reusable_mappings(self.workspace_id, case_id, kind)
+
+    def freight_check_contract_coverage(self, case_id: str, source_case_id: str) -> dict:
+        return self.periods.contract_coverage(self.workspace_id, case_id, source_case_id)
+
+    def freight_prepare_mapping_reuse(self, case_id: str, kind: str, source_case_id: str,
+                                      header: list[str], expected_revision: int | None = None,
+                                      **options) -> dict:
+        with self.db.write():
+            self._require_case(case_id, expected_revision)
+            plan = self.periods.plan_mapping_reuse(self.workspace_id, case_id, kind,
+                                                  source_case_id, header, **options)
+            if not plan["can_prepare"] or plan["already_active"]:
+                return plan
+            provenance = {key: plan[key] for key in ("source_case_id", "source_mapping_version_id",
+                                                      "confirmation_items", "exact_reuse")}
+            draft = self._mapping_draft(case_id, kind, plan, provenance)
+            return {**plan, **draft}
 
     def freight_inspect_asset(self, asset_id: str, cursor: str | None = None,
                               limit: int = 20, **_) -> dict:
+        if self.db.conn.execute("SELECT 1 FROM assets WHERE id=? AND workspace_id=?",
+                                (asset_id, self.workspace_id)).fetchone() is None:
+            raise NotFound("asset not found in this workspace")
         return self.ingest.inspect_asset(asset_id, offset=self._offset(cursor, asset_id),
                                          limit=self._limit(limit))
 
     def freight_prepare_mapping(self, case_id: str, kind: str, header: list[str],
                                 fields: dict | None = None,
-                                expected_revision: int | None = None, **_) -> dict:
-        self._require_case(case_id, expected_revision)
-        doc = self.mappings.prepare(self.workspace_id, case_id, kind, header, fields)
-        digest = canonical_hash({"kind": kind, "structure": doc["structure_digest"]})
-        req_id, nonce = self._new_confirmation("mapping", case_id, digest,
-                                               {"mapping_version_id": doc["id"]})
+                                expected_revision: int | None = None,
+                                amount_units: dict | None = None, **_) -> dict:
+        with self.db.write():
+            self._require_case(case_id, expected_revision)
+            config = mapping_configuration(kind, header, fields, amount_units)
+            return self._mapping_draft(case_id, kind, config, {})
+
+    def _mapping_draft(self, case_id: str, kind: str, config: dict, provenance: dict) -> dict:
+        digest = canonical_hash({"kind": kind, "config": config["configuration_digest"],
+                                 "reuse": provenance})
+        existing = self.db.conn.execute(
+            "SELECT id, payload FROM confirmation_requests WHERE kind='mapping' AND workspace_id=?"
+            " AND case_id=? AND object_digest=? AND status='PENDING' ORDER BY created_at DESC LIMIT 1",
+            (self.workspace_id, case_id, digest)).fetchone()
+        if existing is not None:
+            payload = json.loads(existing["payload"])
+            req_id = existing["id"]
+            doc = {**config, "id": payload["mapping_version_id"], "version": payload["version"],
+                   "mapping_id": payload["mapping_id"], "confirmed": False,
+                   "workspace_id": self.workspace_id, "schema_version": SCHEMA_VERSION,
+                   "confirmation_ref": None}
+        else:
+            doc = self.mappings.prepare(self.workspace_id, case_id, kind, config["header"],
+                                        config["fields"], amount_units=config["amount_units"])
+            payload = {key: doc[key] for key in ("mapping_id", "version", "header", "fields",
+                                                  "amount_units", "configuration_digest")}
+            payload.update(provenance, mapping_version_id=doc["id"], kind=kind)
+            req_id, _ = self._new_confirmation("mapping", case_id, digest, payload)
         doc["confirmation_id"] = req_id
         doc["confirm_route"] = f"/admin/confirmations/{req_id}/confirm"
         return doc
+
+    def freight_get_overview(self, run_id: str, priority: str = "amount",
+                             offset: int = 0, limit: int = 3) -> dict:
+        if priority not in ("amount", "evidence") or type(offset) is not int or offset < 0:
+            raise InvalidInput("use amount/evidence priority and a nonnegative integer offset")
+        if type(limit) is not int or not 1 <= limit <= MAX_PAGE_LIMIT:
+            raise InvalidInput(f"limit must be between 1 and {MAX_PAGE_LIMIT}", field_path="limit")
+        run = self.db.conn.execute("SELECT * FROM runs WHERE run_id=? AND workspace_id=?",
+                                   (run_id, self.workspace_id)).fetchone()
+        if run is None:
+            raise NotFound("run not found in this workspace")
+        return load_run_overview(self.db, dict(run), priority=priority, offset=offset, limit=limit)
+
+    def freight_get_pilot_metrics(self) -> dict:
+        summary = self.pilot.summary()
+        # The local aggregate is sufficient for the expert; keep per-user records on the device.
+        return {key: value for key, value in summary.items() if key != "groups"}
 
     def freight_prepare_rate_rules(self, case_id: str,
                                    expected_revision: int | None = None, **_) -> dict:
@@ -521,10 +655,12 @@ class ReconciliationService:
         run = dict(self.db.conn.execute("SELECT * FROM runs WHERE run_id=?",
                                         (run_id,)).fetchone())
         run["summary"] = summary
+        self.pilot.record_reviewable(case_id, run_id, conn=self.db.conn)
         return run
 
     def freight_get_job(self, job_id: str, **_) -> dict:
-        row = self.db.conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        row = self.db.conn.execute("SELECT * FROM jobs WHERE id=? AND workspace_id=?",
+                                   (job_id, self.workspace_id)).fetchone()
         if row is None:
             raise NotFound("job not found")
         return {"job_id": row["id"], "status": row["status"], "operation": row["operation"],
@@ -533,8 +669,8 @@ class ReconciliationService:
                 "created_at": row["created_at"], "finished_at": row["finished_at"]}
 
     def freight_get_summary(self, run_id: str, **_) -> dict:
-        run = self.db.conn.execute("SELECT * FROM runs WHERE run_id=?",
-                                   (run_id,)).fetchone()
+        run = self.db.conn.execute("SELECT * FROM runs WHERE run_id=? AND workspace_id=?",
+                                   (run_id, self.workspace_id)).fetchone()
         if run is None:
             raise NotFound("run not found")
         summary = json.loads(run["summary"]) if run["summary"] else {}
@@ -555,8 +691,8 @@ class ReconciliationService:
 
     def freight_list_issues(self, run_id: str, code: str | None = None,
                             cursor: str | None = None, limit: int = 50, **_) -> dict:
-        run = self.db.conn.execute("SELECT case_id FROM runs WHERE run_id=?",
-                                   (run_id,)).fetchone()
+        run = self.db.conn.execute("SELECT case_id FROM runs WHERE run_id=? AND workspace_id=?",
+                                   (run_id, self.workspace_id)).fetchone()
         if run is None:
             raise NotFound("run not found")
         qd = canonical_hash({"run": run_id, "code": code})
@@ -623,6 +759,7 @@ class ReconciliationService:
             "calculation_steps": json.loads(result["trace"]) if result else [],
             "bill_lines": lines,
             "trip": trip,
+            "receipts": sources.receipts.get((g["trip_id"], g["occurrence_id"]), []),
             "rules": rule_evidence,
             "decision": dict(decision) if decision else None,
         }
@@ -656,14 +793,36 @@ class ReconciliationService:
             raise InvalidInput("confirmation nonce mismatch")
         if nonce is None:
             nonce = req["nonce"]
-        if req["status"] == "CONFIRMED":
-            return {"id": confirmation_id, "status": "CONFIRMED", "idempotent": True}
         kind = req["kind"]
         payload = json.loads(req["payload"])
+        if kind == "export":
+            return self.exports.release_export(confirmation_id, self.actor_id, nonce)
+        if req["status"] == "CONFIRMED":
+            return {"id": confirmation_id, "status": "CONFIRMED", "idempotent": True}
         now = _now()
         if kind == "mapping":
-            out = self.mappings.confirm(payload["mapping_version_id"], self.actor_id,
-                                        confirmation_id)
+            with self.db.write():
+                if "configuration_digest" in payload:
+                    candidate = self.db.conn.execute(
+                        "SELECT configuration_digest FROM mapping_versions WHERE id=? AND workspace_id=?"
+                        " AND case_id=?", (payload["mapping_version_id"], self.workspace_id,
+                                           req["case_id"])).fetchone()
+                    visible = mapping_configuration(payload["kind"], payload["header"],
+                                                    payload["fields"], payload["amount_units"])
+                    if (candidate is None or candidate[0] != visible["configuration_digest"]
+                            or candidate[0] != payload["configuration_digest"]):
+                        raise VersionConflict("mapping configuration changed; review the current candidate")
+                if "source_case_id" in payload:
+                    prior = self.mappings.get_confirmed(payload["source_case_id"], payload["kind"],
+                                                        workspace_id=self.workspace_id)
+                    if prior is None or prior["id"] != payload["source_mapping_version_id"]:
+                        raise VersionConflict("source mapping changed; prepare the reuse again")
+                out = self.mappings.confirm(payload["mapping_version_id"], self.actor_id,
+                                            confirmation_id)
+                self.db.conn.execute(
+                    "UPDATE confirmation_requests SET status='CONFIRMED', actor_id=?, confirmed_at=?"
+                    " WHERE id=? AND status='PENDING'", (self.actor_id, now, confirmation_id))
+            return out
         elif kind == "rule_bundle":
             return self._confirm_rules(req, payload, now)
         elif kind == "match":
@@ -673,8 +832,6 @@ class ReconciliationService:
             out["confirmed"] = True
         elif kind == "review":
             out = self.reviews.confirm(confirmation_id, self.actor_id, nonce)
-        elif kind == "export":
-            return self.exports.release_export(confirmation_id, self.actor_id, nonce)
         elif kind == "freeze":
             out = self.exports.freeze_run(self.workspace_id, req["case_id"],
                                           payload["run_id"], self.actor_id)
@@ -761,7 +918,7 @@ class ReconciliationService:
     def _new_confirmation(self, kind: str, case_id: str, digest: str,
                           payload: dict) -> tuple[str, str]:
         req_id, nonce = _new_id("CRF"), uuid.uuid4().hex
-        with self.db.conn:
+        with nullcontext() if self.db.conn.in_transaction else self.db.write():
             self.db.conn.execute(
                 "INSERT INTO confirmation_requests (id, kind, workspace_id, case_id,"
                 " object_digest, payload, status, nonce, created_at)"

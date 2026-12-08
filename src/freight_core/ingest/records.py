@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from ..domain import CHARGE_BASE
@@ -13,6 +14,22 @@ from ..errors import InvalidInput
 from ..money import bounded_int, instant, yuan_to_minor
 
 DAMAGED_ID_CHARS = (".", "e", "E")
+INTEGER_AMOUNT = re.compile(r"[+-]?[0-9]+")
+VALUE_ALIASES = {
+    "charge_code": {"基础运费": "BASE", "基本运费": "BASE", "等候费": "WAIT", "等待费": "WAIT",
+                    "过路费": "TOLL", "通行费": "TOLL", "路桥费": "TOLL", "高速费": "TOLL"},
+    "currency": {"人民币": "CNY", "人民币元": "CNY", "RMB": "CNY", "美元": "USD", "港币": "HKD",
+                 "港元": "HKD", "欧元": "EUR", "英镑": "GBP", "日元": "JPY"},
+    "amount_basis": {"含税": "GROSS", "未税": "NET", "不含税": "NET",
+                     "是": "GROSS", "YES": "GROSS", "TRUE": "GROSS",
+                     "否": "NET", "NO": "NET", "FALSE": "NET"},
+    "execution_status": {"已执行": "EXECUTED"},
+    "formula": {"按车次": "PER_TRIP", "按计费块": "WAIT_BLOCKS", "凭票实报": "ACTUAL_RECEIPT"},
+    "verified_status": {"已核验": "VERIFIED", "缺失": "MISSING", "冲突": "CONFLICT"},
+}
+UNIT_LABELS = {"元": "yuan", "人民币元": "yuan", "yuan": "yuan", "cnyyuan": "yuan",
+               "分": "minor", "人民币分": "minor", "fen": "minor", "minor": "minor"}
+AmountUnits = str | dict[str, str]
 
 
 def _clean(value: str | None) -> str | None:
@@ -25,8 +42,14 @@ def _clean(value: str | None) -> str | None:
 def _require(row: dict, key: str, locator: str) -> str:
     v = _clean(row.get(key))
     if v is None:
-        raise InvalidInput(f"missing required field {key} at {locator}")
+        raise InvalidInput(f"missing required field {key} at {locator}", field_path=key)
     return v
+
+
+def _enum(row: dict, key: str, locator: str, *, required: bool = True) -> str:
+    value = _require(row, key, locator) if required else _clean(row.get(key)) or ""
+    normalized = value.upper()
+    return VALUE_ALIASES[key].get(normalized, normalized)
 
 
 def _check_id(value: str, field_name: str, locator: str) -> str:
@@ -39,16 +62,37 @@ def _check_id(value: str, field_name: str, locator: str) -> str:
     return value
 
 
-def _amount_minor(row: dict, key: str, locator: str, unit: str) -> int:
-    raw = _clean(row.get(key))
-    if raw is None:
-        raise InvalidInput(f"missing {key} at {locator}")
+def amount_minor(value: str, unit: str | None) -> int:
+    """Convert explicitly designated yuan or minor units to bounded integer minor units."""
+    if not isinstance(value, str):
+        raise InvalidInput("amount must be a whole or decimal number written as text")
+    raw = value.strip()
     if unit == "yuan":
         return yuan_to_minor(raw)
+    if unit != "minor":
+        raise InvalidInput("confirm the amount unit as yuan or minor")
+    if not INTEGER_AMOUNT.fullmatch(raw):
+        raise InvalidInput("minor units require a whole number")
     try:
         return bounded_int(int(raw))
-    except (ValueError, InvalidInput) as exc:
-        raise InvalidInput(f"PARSE_FAILED {key}={raw!r} at {locator}") from exc
+    except ValueError as exc:
+        raise InvalidInput("amount is out of range") from exc
+
+
+def _amount_minor(row: dict, key: str, locator: str, units: AmountUnits, *, signed: bool = False) -> int:
+    value = _require(row, key, locator)
+    unit = units.get(key) if isinstance(units, dict) else units
+    row_unit = _clean(row.get("amount_unit")) if key == "amount_minor" else None
+    if row_unit and UNIT_LABELS.get(row_unit.casefold()) != unit:
+        raise InvalidInput(f"source amount unit {row_unit!r} conflicts with the approved unit at {locator}",
+                           field_path="amount_unit")
+    try:
+        amount = amount_minor(value, unit)
+        if not signed and amount < 0:
+            raise InvalidInput("amount cannot be negative")
+        return amount
+    except InvalidInput as exc:
+        raise InvalidInput(f"PARSE_FAILED {key}={value!r} at {locator}: {exc}", field_path=key) from exc
 
 
 def _opt_int(row: dict, key: str, locator: str) -> int | None:
@@ -69,7 +113,7 @@ class ParsedRecord:
     error: str | None = None
 
 
-def parse_trips_row(row: dict, row_number: int, unit: str = "minor") -> dict:
+def parse_trips_row(row: dict, row_number: int, unit: AmountUnits = "minor") -> dict:
     locator = f"row={row_number}"
     trip_id = _check_id(_require(row, "trip_id", locator), "trip_id", locator)
     departed = _require(row, "departed_at", locator)
@@ -82,17 +126,17 @@ def parse_trips_row(row: dict, row_number: int, unit: str = "minor") -> dict:
         "vehicle_class": _require(row, "vehicle_class", locator),
         "service_leg_id": _require(row, "service_leg_id", locator),
         "departed_at": departed,
-        "execution_status": _require(row, "execution_status", locator),
+        "execution_status": _enum(row, "execution_status", locator),
         "order_ids": order_ids,
         "row_number": row_number,
     }
 
 
-def parse_bill_row(row: dict, row_number: int, unit: str = "minor") -> dict:
+def parse_bill_row(row: dict, row_number: int, unit: AmountUnits = "minor") -> dict:
     locator = f"row={row_number}"
     line_id = _check_id(_require(row, "line_id", locator), "line_id", locator)
-    amount = _amount_minor(row, "amount_minor", locator, unit)
-    charge_code = _require(row, "charge_code", locator).upper()
+    amount = _amount_minor(row, "amount_minor", locator, unit, signed=True)
+    charge_code = _enum(row, "charge_code", locator)
     occurrence = _clean(row.get("occurrence_id"))
     if charge_code == CHARGE_BASE:
         occurrence = occurrence or "BASE"
@@ -112,14 +156,14 @@ def parse_bill_row(row: dict, row_number: int, unit: str = "minor") -> dict:
         "charge_code": charge_code,
         "occurrence_id": occurrence,
         "amount_minor": amount,
-        "currency": _require(row, "currency", locator).upper(),
-        "amount_basis": _require(row, "amount_basis", locator).upper(),
+        "currency": _enum(row, "currency", locator),
+        "amount_basis": _enum(row, "amount_basis", locator),
         "reversal_of": reversal_of,
         "row_number": row_number,
     }
 
 
-def parse_rates_row(row: dict, row_number: int, unit: str = "minor") -> dict:
+def parse_rates_row(row: dict, row_number: int, unit: AmountUnits = "minor") -> dict:
     locator = f"row={row_number}"
     eff_from = _require(row, "effective_from", locator)
     eff_to = _require(row, "effective_to", locator)
@@ -127,6 +171,8 @@ def parse_rates_row(row: dict, row_number: int, unit: str = "minor") -> dict:
     if t <= f:
         raise InvalidInput(f"empty or reversed rule interval at {locator}")
     rate = _amount_minor(row, "rate_minor", locator, unit)
+    cap = (_amount_minor(row, "cap_minor", locator, unit if isinstance(unit, dict) else "minor")
+           if _clean(row.get("cap_minor")) is not None else None)
     source_ref = _clean(row.get("source_ref")) or f"row={row_number}"
     return {
         "rule_id": _require(row, "rule_id", locator),
@@ -134,28 +180,28 @@ def parse_rates_row(row: dict, row_number: int, unit: str = "minor") -> dict:
         "carrier_id": _require(row, "carrier_id", locator),
         "route_id": _require(row, "route_id", locator),
         "vehicle_class": _require(row, "vehicle_class", locator),
-        "charge_code": _require(row, "charge_code", locator).upper(),
-        "currency": _require(row, "currency", locator).upper(),
-        "amount_basis": _require(row, "amount_basis", locator).upper(),
+        "charge_code": _enum(row, "charge_code", locator),
+        "currency": _enum(row, "currency", locator),
+        "amount_basis": _enum(row, "amount_basis", locator),
         "effective_from": eff_from,
         "effective_to": eff_to,
-        "formula": _require(row, "formula", locator),
+        "formula": _enum(row, "formula", locator),
         "rate_minor": rate,
         "free_seconds": _opt_int(row, "free_seconds", locator) or 0,
         "block_seconds": _opt_int(row, "block_seconds", locator) or 1,
-        "cap_minor": _opt_int(row, "cap_minor", locator),
+        "cap_minor": cap,
         "source_refs": [source_ref],
         "row_number": row_number,
     }
 
 
-def parse_waiting_row(row: dict, row_number: int, unit: str = "minor") -> dict:
+def parse_waiting_row(row: dict, row_number: int, unit: AmountUnits = "minor") -> dict:
     locator = f"row={row_number}"
     occurrence = _require(row, "occurrence_id", locator)
     trip_id = _check_id(_require(row, "trip_id", locator), "trip_id", locator)
     arrived = _clean(row.get("arrived_at"))
     departed = _clean(row.get("departed_at"))
-    verified = (_clean(row.get("verified_status")) or "").upper() == "VERIFIED"
+    verified = _enum(row, "verified_status", locator, required=False) == "VERIFIED"
     if arrived and departed:
         a, d = instant(arrived), instant(departed)
         elapsed = int((d - a).total_seconds())
@@ -184,7 +230,7 @@ def parse_waiting_row(row: dict, row_number: int, unit: str = "minor") -> dict:
     }
 
 
-def parse_receipt_row(row: dict, row_number: int, unit: str = "minor") -> dict:
+def parse_receipt_row(row: dict, row_number: int, unit: AmountUnits = "minor") -> dict:
     locator = f"row={row_number}"
     receipt_id = _check_id(_require(row, "receipt_id", locator), "receipt_id", locator)
     amount = _amount_minor(row, "amount_minor", locator, unit)
@@ -193,15 +239,15 @@ def parse_receipt_row(row: dict, row_number: int, unit: str = "minor") -> dict:
         "trip_id": _check_id(_require(row, "trip_id", locator), "trip_id", locator),
         "occurrence_id": _require(row, "occurrence_id", locator),
         "amount_minor": amount,
-        "currency": _require(row, "currency", locator).upper(),
-        "amount_basis": _require(row, "amount_basis", locator).upper(),
-        "verified_status": (_clean(row.get("verified_status")) or "").upper(),
+        "currency": _enum(row, "currency", locator),
+        "amount_basis": _enum(row, "amount_basis", locator),
+        "verified_status": _enum(row, "verified_status", locator),
         "file_ref": _clean(row.get("evidence_ref")),
         "row_number": row_number,
     }
 
 
-def parse_pod_row(row: dict, row_number: int, unit: str = "minor") -> dict:
+def parse_pod_row(row: dict, row_number: int, unit: AmountUnits = "minor") -> dict:
     locator = f"row={row_number}"
     return {
         "evidence_id": _check_id(_require(row, "evidence_id", locator), "evidence_id", locator),
@@ -210,7 +256,7 @@ def parse_pod_row(row: dict, row_number: int, unit: str = "minor") -> dict:
         "evidence_type": (_require(row, "evidence_type", locator)).upper(),
         "file_ref": _clean(row.get("asset_filename")),
         "page_or_row": _clean(row.get("page_or_row")),
-        "verified_status": (_clean(row.get("verified_status")) or "").upper(),
+        "verified_status": _enum(row, "verified_status", locator, required=False),
         "reviewer_ref": _clean(row.get("reviewer_ref")),
         "row_number": row_number,
     }
